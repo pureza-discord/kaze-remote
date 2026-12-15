@@ -26,9 +26,12 @@ if (-not $SkipBuild) {
 
 Write-Output "3) Creating Portable distribution (v$Version [$Channel])..."
 $distDir = Join-Path $root 'dist'
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+# Remove instaladores e portateis legados de versoes anteriores antes de empacotar
+Get-ChildItem -Path $distDir -Filter 'KazeLink-Setup-v*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem -Path $distDir -Filter 'KazeLink-Portable-v*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 $portName = "KazeLink-Portable-v$Version-win64"
 $portDir = Join-Path $distDir $portName
-if (Test-Path $portDir) { Remove-Item $portDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $portDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $portDir 'resources\branding') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $portDir 'resources\donate') | Out-Null
@@ -54,6 +57,7 @@ start "" "%~dp0kaze-host.exe"
 $zipPath = Join-Path $distDir "$portName.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path "$portDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+Remove-Item $portDir -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Output "4) Building Inno Setup installer (KazeLink-Setup-v$Version.exe)..."
 $isccCandidates = @(
