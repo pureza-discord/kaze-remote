@@ -23,19 +23,19 @@ use kaze_net::{
 };
 use kaze_proto::{
     ControlMessage, ControlOwnerState, FpsTarget, InputDatagram, InputEvent, MonitorDescriptor,
-    MouseBtn, PriorityMode, QualityPreset, VideoCodec, PROTOCOL_VERSION,
+    MouseBtn, PermissionSet, PriorityMode, QualityPreset, VideoCodec, PROTOCOL_VERSION,
 };
 use kaze_signaling::{
     discover_lan_ipv4s, discover_public_addr_and_nat, same_ipv4_subnet24, HttpResolveReq,
     HttpSignalingClient, DEFAULT_SIGNALING_URL,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode, SetBrushOrgEx,
-    SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HALFTONE,
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode,
+    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HALFTONE,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -47,11 +47,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetWindowLongW,
-    GetWindowRect, LoadCursorW, LoadIconW, PeekMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, GetClientRect, GetWindowLongW, GetWindowRect, LoadCursorW, LoadIconW,
+    PeekMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, GWLP_USERDATA, HWND_TOP, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SW_SHOW,
+    ICON_SMALL, IDC_ARROW, MF_CHECKED, MF_STRING, MSG, PM_REMOVE, SWP_FRAMECHANGED,
+    SWP_NOOWNERZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
     WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
@@ -125,10 +127,13 @@ struct ViewerShared {
     control_state: Mutex<ControlOwnerState>,
     monitors: Mutex<Vec<MonitorDescriptor>>,
     selected_monitor: Mutex<u32>,
-    quality_idx: Mutex<usize>,
-    fps_60: AtomicBool,
+    requested_preset: Mutex<QualityPreset>,
+    requested_fps: Mutex<FpsTarget>,
+    requested_priority: Mutex<PriorityMode>,
+    audio_on: AtomicBool,
     hud_on: AtomicBool,
     remote_name: Mutex<String>,
+    last_direct_fail_reason: Mutex<String>,
     last_lan_candidates: Mutex<Vec<SocketAddr>>,
     toolbar_visible: AtomicBool,
     toolbar_last_hover: Mutex<Instant>,
@@ -171,13 +176,64 @@ impl ViewerShared {
         }
     }
 
-    fn current_quality(&self) -> (QualityPreset, &'static str) {
-        match *self.quality_idx.lock().unwrap() % 5 {
-            0 => (QualityPreset::Auto, "Auto"),
-            1 => (QualityPreset::Hd720, "720p"),
-            2 => (QualityPreset::Fhd1080, "1080p"),
-            3 => (QualityPreset::Qhd2K, "2K"),
-            _ => (QualityPreset::Uhd4K, "4K"),
+    fn current_quality_label(&self) -> &'static str {
+        match *self.requested_preset.lock().unwrap() {
+            QualityPreset::Auto => "Auto",
+            QualityPreset::Uhd4K => "4K",
+            QualityPreset::Qhd2K => "2K",
+            QualityPreset::Fhd1080 => "1080p",
+            QualityPreset::Hd720 => "720p",
+        }
+    }
+
+    fn current_fps_label(&self) -> &'static str {
+        match *self.requested_fps.lock().unwrap() {
+            FpsTarget::Fps30 => "30",
+            FpsTarget::Fps60 => "60",
+            FpsTarget::Max(_) => "Máx",
+        }
+    }
+
+    fn current_priority_label(&self) -> &'static str {
+        match *self.requested_priority.lock().unwrap() {
+            PriorityMode::Fluidity => "Fluidez",
+            PriorityMode::Sharpness => "Nitidez",
+        }
+    }
+
+    fn push_quality_update(&self) {
+        let preset = *self.requested_preset.lock().unwrap();
+        let fps = *self.requested_fps.lock().unwrap();
+        let priority = *self.requested_priority.lock().unwrap();
+        self.send_control(ControlMessage::QualityUpdate {
+            preset,
+            fps,
+            priority,
+        });
+    }
+
+    fn format_requested_vs_delivered(&self, path: TransportPath, del_w: u32, del_h: u32, del_fps: u64) -> String {
+        let req_p = *self.requested_preset.lock().unwrap();
+        let req_f = *self.requested_fps.lock().unwrap();
+        let req_lbl = format!("{}{}", self.current_quality_label(), self.current_fps_label());
+        let del_lbl = format!("{del_w}x{del_h}@{del_fps}fps");
+        let target_h = req_p.target_height().unwrap_or(1080);
+        let target_fps = req_f.as_hz() as u64;
+
+        let reason = if path.is_relay() {
+            Some("Relay Cloudflare 443 — limite de banda/latência")
+        } else if del_fps > 0 && del_fps + 10 < target_fps {
+            Some("limite do encoder/rede")
+        } else if del_h > 0 && req_p != QualityPreset::Auto && del_h + 40 < target_h {
+            Some("resolução do monitor host ou ABR")
+        } else {
+            None
+        };
+
+        if let Some(why) = reason {
+            format!("Pedido: {req_lbl} | Entregue: {del_lbl} ({why})")
+        } else {
+            format!("Pedido: {req_lbl} | Entregue: {del_lbl}")
         }
     }
 
@@ -406,10 +462,13 @@ fn main() -> anyhow::Result<()> {
         control_state: Mutex::new(ControlOwnerState::RemoteActive),
         monitors: Mutex::new(Vec::new()),
         selected_monitor: Mutex::new(0),
-        quality_idx: Mutex::new(0),
-        fps_60: AtomicBool::new(true),
+        requested_preset: Mutex::new(QualityPreset::Auto),
+        requested_fps: Mutex::new(FpsTarget::Fps60),
+        requested_priority: Mutex::new(PriorityMode::Fluidity),
+        audio_on: AtomicBool::new(true),
         hud_on: AtomicBool::new(true),
         remote_name: Mutex::new(clean_target.clone()),
+        last_direct_fail_reason: Mutex::new(String::new()),
         last_lan_candidates: Mutex::new(Vec::new()),
         toolbar_visible: AtomicBool::new(true),
         toolbar_last_hover: Mutex::new(Instant::now()),
@@ -835,6 +894,22 @@ async fn establish_session_link(
                 "INFO",
                 &format!("LAN Direta falhou (same_subnet={same_subnet}): {:?}", errs),
             );
+            let reason = if !same_subnet {
+                format!(
+                    "Sub-redes diferentes (este PC: {:?} vs Host: {:?})",
+                    my_lan_ips,
+                    lan_candidates.iter().map(|a| a.ip()).collect::<Vec<_>>()
+                )
+            } else {
+                format!(
+                    "LAN {} sem resposta (UDP 45891 / TCP 45892 — verifique Firewall ou AP Isolation)",
+                    lan_candidates
+                        .first()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "desconhecida".into())
+                )
+            };
+            *shared.last_direct_fail_reason.lock().unwrap() = reason;
             errs
         }
     };
@@ -1359,6 +1434,41 @@ fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+unsafe fn show_popup_menu(
+    hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    items: &[(usize, &str, bool)],
+) -> Option<usize> {
+    let Ok(menu) = CreatePopupMenu() else {
+        return None;
+    };
+    for &(id, label, checked) in items {
+        let mut flags = MF_STRING;
+        if checked {
+            flags |= MF_CHECKED;
+        }
+        let wlbl: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(wlbl.as_ptr()));
+    }
+    let _ = SetForegroundWindow(hwnd);
+    let chosen = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        screen_x,
+        screen_y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+    if chosen.0 > 0 {
+        Some(chosen.0 as usize)
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1513,7 +1623,7 @@ unsafe extern "system" fn wnd_proc(
                         let top_off = bar_h + relay_h;
                         let vid_area_h = (win_h - top_off).max(1);
 
-                        // Aviso claro quando operando via Relay Cloudflare (perfil econômico)
+                        // Aviso claro quando operando via Relay Cloudflare (perfil econômico) + motivo exato da falha LAN
                         if path.is_relay() {
                             let r_warn = RECT {
                                 left: 0,
@@ -1525,11 +1635,14 @@ unsafe extern "system" fn wnd_proc(
                             FillRect(hdc, &r_warn, wbr);
                             let _ = DeleteObject(wbr);
                             SetTextColor(hdc, COLORREF(0x0066_C4F2));
+                            let why = shared.last_direct_fail_reason.lock().unwrap().clone();
+                            let msg_txt = if why.is_empty() {
+                                "Relay Cloudflare 443 (qualidade reduzida 720p30) — clique 'Tentar Direta' na barra".to_string()
+                            } else {
+                                format!("Relay 443 (720p30) · Motivo LAN: {why} · Clique 'Tentar Direta'")
+                            };
                             let mut wr = r_warn;
-                            let mut wt: Vec<u16> =
-                                "Conexão via Relay Cloudflare (qualidade reduzida 720p30) — para 60 FPS use a mesma rede local e clique 'Forçar Direta'"
-                                    .encode_utf16()
-                                    .collect();
+                            let mut wt: Vec<u16> = msg_txt.encode_utf16().collect();
                             DrawTextW(hdc, &mut wt, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                         }
 
@@ -1591,10 +1704,11 @@ unsafe extern "system" fn wnd_proc(
                                 let rtt = shared.last_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
                                 let mbps = shared.bitrate_kbps.load(Ordering::Relaxed) as f64 / 1000.0;
                                 let codec = shared.codec_label.lock().unwrap().clone();
+                                let rvd = shared.format_requested_vs_delivered(path, w, h, fps);
                                 let hud_text = format!(
-                                    " {r_lbl} · {w}x{h} · {fps} FPS · {rtt:.0} ms · {mbps:.1} Mbps · {codec} "
+                                    " {r_lbl} · {rvd} · {rtt:.0} ms · {mbps:.1} Mbps · {codec} "
                                 );
-                                let hud_w = (hud_text.len() as i32 * 7 + 20).min(win_w - 24);
+                                let hud_w = (hud_text.len() as i32 * 7 + 22).min(win_w - 24);
                                 let hud_r = RECT {
                                     left: 12,
                                     top: top_off + 10,
@@ -1632,26 +1746,26 @@ unsafe extern "system" fn wnd_proc(
                             FillRect(hdc, &bar, bar_br);
                             let _ = DeleteObject(bar_br);
 
-                            let (_, q_label) = shared.current_quality();
-                            let fps_label = if shared.fps_60.load(Ordering::Relaxed) { "60 FPS" } else { "30 FPS" };
+                            let q_label = shared.current_quality_label();
+                            let fps_label = shared.current_fps_label();
+                            let prio_label = shared.current_priority_label();
                             let scale_label = match *shared.scale_mode.lock().unwrap() {
-                                ScaleMode::Fit => "Escala: Ajustar",
-                                ScaleMode::OneToOne => "Escala: 100% (1:1)",
+                                ScaleMode::Fit => "Escala: Ajustar ▾",
+                                ScaleMode::OneToOne => "Escala: 100% ▾",
                             };
                             let mon_idx = *shared.selected_monitor.lock().unwrap();
                             let mon_cnt = shared.monitors.lock().unwrap().len().max(1);
-                            let mon_label = format!("Mon {}/{}", mon_idx + 1, mon_cnt);
-                            let fs_label = if shared.fullscreen.lock().unwrap().active { "Sair Cheia" } else { "Tela Cheia" };
-                            let hud_label = if shared.hud_on.load(Ordering::Relaxed) { "HUD: ON" } else { "HUD" };
+                            let mon_label = format!("Mon {}/{} ▾", mon_idx + 1, mon_cnt);
+                            let aud_label = if shared.audio_on.load(Ordering::Relaxed) { "Áudio: ON ▾" } else { "Áudio: OFF ▾" };
 
                             let specs: [(&str, String, u32, u32); 8] = [
-                                ("scale", scale_label.to_string(), 0x0029_1C14, 0x00E8_C85B),
-                                ("quality", format!("Qual: {q_label}"), 0x0029_1C14, 0x00E9_EFF2),
-                                ("fps", fps_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
+                                ("quality", format!("Res: {q_label} ▾"), 0x0029_1C14, 0x00E8_C85B),
+                                ("fps", format!("FPS: {fps_label} ▾"), 0x0029_1C14, 0x00E9_EFF2),
+                                ("priority", format!("{prio_label} ▾"), 0x0029_1C14, 0x00E9_EFF2),
+                                ("scale", scale_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
                                 ("monitor", mon_label, 0x0029_1C14, 0x00E9_EFF2),
-                                ("fullscreen", fs_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
-                                ("force_direct", "Forçar Direta".to_string(), 0x001E_2D1A, 0x008C_D63D),
-                                ("hud", hud_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
+                                ("audio", aud_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
+                                ("force_direct", "Tentar Direta".to_string(), 0x001E_2D1A, 0x008C_D63D),
                                 ("disconnect", "Desconectar".to_string(), 0x0052_42C8, 0x00FF_FFFF),
                             ];
 
@@ -1751,66 +1865,141 @@ unsafe extern "system" fn wnd_proc(
                             .unwrap()
                             .iter()
                             .find(|b| x >= b.x0 && x <= b.x1)
-                            .map(|b| b.id);
+                            .copied();
                         if let Some(btn) = clicked {
-                            match btn {
-                                "scale" => {
-                                    let mut sm = shared.scale_mode.lock().unwrap();
-                                    *sm = match *sm {
-                                        ScaleMode::Fit => ScaleMode::OneToOne,
-                                        ScaleMode::OneToOne => ScaleMode::Fit,
-                                    };
-                                    shared.scroll_x.store(0, Ordering::Relaxed);
-                                    shared.scroll_y.store(0, Ordering::Relaxed);
-                                }
+                            let mut pt = POINT { x: btn.x0, y: TOOLBAR_H };
+                            let _ = ClientToScreen(hwnd, &mut pt);
+                            match btn.id {
                                 "quality" => {
-                                    let mut qi = shared.quality_idx.lock().unwrap();
-                                    *qi = (*qi + 1) % 5;
-                                    drop(qi);
-                                    let (preset, _) = shared.current_quality();
-                                    let fps = if shared.fps_60.load(Ordering::Relaxed) {
-                                        FpsTarget::Fps60
-                                    } else {
-                                        FpsTarget::Fps30
-                                    };
-                                    shared.send_control(ControlMessage::QualityUpdate {
-                                        preset,
-                                        fps,
-                                        priority: PriorityMode::Fluidity,
-                                    });
+                                    let cur = *shared.requested_preset.lock().unwrap();
+                                    let items = [
+                                        (1usize, "Auto (LAN Nativa / 1080p+)", cur == QualityPreset::Auto),
+                                        (2, "4K Ultra HD (2160p)", cur == QualityPreset::Uhd4K),
+                                        (3, "2K / QHD (1440p)", cur == QualityPreset::Qhd2K),
+                                        (4, "Full HD (1080p)", cur == QualityPreset::Fhd1080),
+                                        (5, "HD (720p)", cur == QualityPreset::Hd720),
+                                    ];
+                                    if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
+                                        let next = match sel {
+                                            2 => QualityPreset::Uhd4K,
+                                            3 => QualityPreset::Qhd2K,
+                                            4 => QualityPreset::Fhd1080,
+                                            5 => QualityPreset::Hd720,
+                                            _ => QualityPreset::Auto,
+                                        };
+                                        *shared.requested_preset.lock().unwrap() = next;
+                                        shared.push_quality_update();
+                                    }
                                 }
                                 "fps" => {
-                                    let next = !shared.fps_60.load(Ordering::Relaxed);
-                                    shared.fps_60.store(next, Ordering::Relaxed);
-                                    let (preset, _) = shared.current_quality();
-                                    shared.send_control(ControlMessage::QualityUpdate {
-                                        preset,
-                                        fps: if next { FpsTarget::Fps60 } else { FpsTarget::Fps30 },
-                                        priority: PriorityMode::Fluidity,
-                                    });
+                                    let cur = *shared.requested_fps.lock().unwrap();
+                                    let items = [
+                                        (1usize, "30 FPS", matches!(cur, FpsTarget::Fps30)),
+                                        (2, "60 FPS", matches!(cur, FpsTarget::Fps60)),
+                                        (3, "Máx (120 FPS)", matches!(cur, FpsTarget::Max(_))),
+                                    ];
+                                    if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
+                                        let next = match sel {
+                                            1 => FpsTarget::Fps30,
+                                            3 => FpsTarget::Max(120),
+                                            _ => FpsTarget::Fps60,
+                                        };
+                                        *shared.requested_fps.lock().unwrap() = next;
+                                        shared.push_quality_update();
+                                    }
+                                }
+                                "priority" => {
+                                    let cur = *shared.requested_priority.lock().unwrap();
+                                    let items = [
+                                        (1usize, "Fluidez (prioriza FPS)", cur == PriorityMode::Fluidity),
+                                        (2, "Nitidez (prioriza resolução/texto)", cur == PriorityMode::Sharpness),
+                                    ];
+                                    if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
+                                        let next = if sel == 2 {
+                                            PriorityMode::Sharpness
+                                        } else {
+                                            PriorityMode::Fluidity
+                                        };
+                                        *shared.requested_priority.lock().unwrap() = next;
+                                        shared.push_quality_update();
+                                    }
+                                }
+                                "scale" => {
+                                    let cur = *shared.scale_mode.lock().unwrap();
+                                    let is_fs = shared.fullscreen.lock().unwrap().active;
+                                    let items = [
+                                        (1usize, "Ajustar à janela (Proporção)", cur == ScaleMode::Fit && !is_fs),
+                                        (2, "100% (1:1 com rolagem por setas)", cur == ScaleMode::OneToOne && !is_fs),
+                                        (3, if is_fs { "Sair da Tela Cheia (F11)" } else { "Tela Cheia (F11)" }, is_fs),
+                                        (4, if shared.hud_on.load(Ordering::Relaxed) { "Ocultar HUD de métricas" } else { "Mostrar HUD de métricas" }, shared.hud_on.load(Ordering::Relaxed)),
+                                    ];
+                                    if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
+                                        match sel {
+                                            1 => {
+                                                *shared.scale_mode.lock().unwrap() = ScaleMode::Fit;
+                                                shared.scroll_x.store(0, Ordering::Relaxed);
+                                                shared.scroll_y.store(0, Ordering::Relaxed);
+                                            }
+                                            2 => {
+                                                *shared.scale_mode.lock().unwrap() = ScaleMode::OneToOne;
+                                                shared.scroll_x.store(0, Ordering::Relaxed);
+                                                shared.scroll_y.store(0, Ordering::Relaxed);
+                                            }
+                                            3 => toggle_fullscreen(hwnd, shared),
+                                            4 => {
+                                                let n = !shared.hud_on.load(Ordering::Relaxed);
+                                                shared.hud_on.store(n, Ordering::Relaxed);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                 }
                                 "monitor" => {
-                                    let cnt = shared.monitors.lock().unwrap().len().max(1) as u32;
-                                    let mut sel = shared.selected_monitor.lock().unwrap();
-                                    *sel = (*sel + 1) % cnt;
-                                    let id_m = *sel;
-                                    drop(sel);
-                                    shared.send_control(ControlMessage::SelectMonitor { monitor_id: id_m });
+                                    let mons = shared.monitors.lock().unwrap().clone();
+                                    let cur = *shared.selected_monitor.lock().unwrap();
+                                    let mut owned: Vec<(usize, String, bool)> = Vec::new();
+                                    if mons.is_empty() {
+                                        owned.push((1, "Monitor 1 (Principal)".into(), cur == 0));
+                                    } else {
+                                        for (idx, m) in mons.iter().enumerate() {
+                                            owned.push((
+                                                idx + 1,
+                                                format!("Monitor {} ({}x{})", idx + 1, m.width, m.height),
+                                                cur == m.id,
+                                            ));
+                                        }
+                                    }
+                                    let refs: Vec<(usize, &str, bool)> = owned
+                                        .iter()
+                                        .map(|(id, s, ck)| (*id, s.as_str(), *ck))
+                                        .collect();
+                                    if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &refs) {
+                                        let mon_id = mons.get(sel - 1).map(|m| m.id).unwrap_or((sel - 1) as u32);
+                                        *shared.selected_monitor.lock().unwrap() = mon_id;
+                                        shared.send_control(ControlMessage::SelectMonitor { monitor_id: mon_id });
+                                    }
                                 }
-                                "fullscreen" => {
-                                    toggle_fullscreen(hwnd, shared);
+                                "audio" => {
+                                    let on = shared.audio_on.load(Ordering::Relaxed);
+                                    let items = [
+                                        (1usize, "Áudio do PC remoto: Ativado", on),
+                                        (2, "Áudio do PC remoto: Desativado", !on),
+                                    ];
+                                    if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
+                                        let next = sel == 1;
+                                        shared.audio_on.store(next, Ordering::Relaxed);
+                                        let mut p = PermissionSet::default();
+                                        p.audio = next;
+                                        shared.send_control(ControlMessage::PermissionUpdate(p));
+                                    }
                                 }
                                 "force_direct" => {
                                     shared.force_direct_mode.store(true, Ordering::SeqCst);
                                     shared.reconnect_now.store(true, Ordering::SeqCst);
                                     shared.set_steps(
-                                        vec![format!("• Forçando conexão direta (LAN/P2P) com {}...", shared.target_raw)],
+                                        vec![format!("• Tentando conexão direta (LAN/P2P) com {}...", shared.target_raw)],
                                         hwnd.0 as isize,
                                     );
-                                }
-                                "hud" => {
-                                    let next = !shared.hud_on.load(Ordering::Relaxed);
-                                    shared.hud_on.store(next, Ordering::Relaxed);
                                 }
                                 "disconnect" => {
                                     shared.send_control(ControlMessage::Disconnect {

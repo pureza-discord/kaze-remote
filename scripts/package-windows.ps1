@@ -33,7 +33,7 @@ New-Item -ItemType Directory -Force -Path $portDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $portDir 'resources\branding') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $portDir 'resources\donate') | Out-Null
 
-foreach ($bin in @('kaze-app.exe', 'kaze-host.exe', 'kaze-viewer.exe', 'kaze-signaling.exe')) {
+foreach ($bin in @('kaze-app.exe', 'kaze-host.exe', 'kaze-viewer.exe', 'kaze-updater.exe', 'kaze-signaling.exe')) {
   Copy-Item (Join-Path $root "target\release\$bin") (Join-Path $portDir $bin) -Force
 }
 Copy-Item (Join-Path $root 'resources\branding\*') (Join-Path $portDir 'resources\branding') -Force

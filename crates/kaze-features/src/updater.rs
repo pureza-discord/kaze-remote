@@ -517,10 +517,11 @@ pub fn download_and_verify_setup(
     Ok(out_path)
 }
 
-const CORE_BINARIES: [&str; 4] = [
+const CORE_BINARIES: [&str; 5] = [
     "kaze-app.exe",
     "kaze-host.exe",
     "kaze-viewer.exe",
+    "kaze-updater.exe",
     "kaze-signaling.exe",
 ];
 

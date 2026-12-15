@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-app"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "kaze-audio",
@@ -361,6 +361,7 @@ dependencies = [
  "kaze-codec",
  "kaze-crypto",
  "kaze-features",
+ "kaze-input",
  "kaze-net",
  "kaze-proto",
  "kaze-signaling",
@@ -372,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-audio"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "lz4_flex",
  "thiserror",
@@ -381,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-bench"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -399,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-capture"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "kaze-proto",
  "thiserror",
@@ -408,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-codec"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "kaze-capture",
  "kaze-proto",
@@ -419,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-crypto"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "argon2",
  "ed25519-dalek",
@@ -436,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-features"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -451,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-host"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -471,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-input"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "kaze-proto",
  "thiserror",
@@ -480,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-mobile-ffi"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "kaze-crypto",
  "kaze-features",
@@ -489,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-net"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "bytes",
  "futures-util",
@@ -508,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-proto"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde",
  "thiserror",
@@ -516,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-sign"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -528,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-signaling"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -540,8 +541,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaze-updater"
+version = "1.0.4"
+dependencies = [
+ "anyhow",
+ "kaze-features",
+ "kaze-input",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "kaze-viewer"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "bytes",

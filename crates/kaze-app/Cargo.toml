@@ -10,6 +10,7 @@ kaze-capture = { path = "../kaze-capture" }
 kaze-codec = { path = "../kaze-codec" }
 kaze-crypto = { path = "../kaze-crypto" }
 kaze-features = { path = "../kaze-features" }
+kaze-input = { path = "../kaze-input" }
 kaze-net = { path = "../kaze-net" }
 kaze-proto = { path = "../kaze-proto" }
 kaze-signaling = { path = "../kaze-signaling" }

@@ -3,7 +3,7 @@
 ; upgrade preservando %APPDATA%\KazeLink, modo silencioso (/VERYSILENT) e desinstalacao limpa.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.3"
+  #define MyAppVersion "1.0.4"
 #endif
 
 #define MyAppName "Kaze Link"
@@ -93,6 +93,7 @@ Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "Rede e Fi
 Source: "..\target\release\kaze-app.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\target\release\kaze-host.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\target\release\kaze-viewer.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "..\target\release\kaze-updater.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
 Source: "..\target\release\kaze-signaling.exe"; DestDir: "{app}"; Components: signaling; Flags: ignoreversion
 Source: "..\resources\branding\*"; DestDir: "{app}\resources\branding"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\resources\donate\*"; DestDir: "{app}\resources\donate"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs

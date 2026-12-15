@@ -27,7 +27,10 @@ use kaze_features::runtime_ipc::{
     write_host_status, ConnectedPeerInfo, HostStatusSnapshot, PendingPeerInfo,
 };
 use kaze_features::social::app_data_dir;
-use kaze_input::{OwnerPriorityGuard, PriorityHookHandle, WindowsInputInjector};
+use kaze_input::{
+    emergency_unhook_and_release_keys, install_input_safety_panic_hook, OwnerPriorityGuard,
+    PriorityHookHandle, WindowsInputInjector,
+};
 use kaze_net::{
     create_quic_server_with_socket, create_tcp_tls_acceptor, punch_udp_hole,
     run_lan_beacon_responder, ReceivedVideoFrame, SessionLink, TlsAcceptor, TransportPath,
@@ -114,7 +117,7 @@ fn parse_args() -> Args {
         permanent_id: None,
         data_dir: app_data_dir(),
         fps: 60,
-        max_height: Some(1080),
+        max_height: None,
         monitor_id: 0,
         codec_pref: CodecPreference::Auto,
         bitrate_kbps: 6000,
@@ -217,6 +220,8 @@ fn parse_args() -> Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Segurança crítica: qualquer panic libera hooks WH_KEYBOARD_LL/WH_MOUSE_LL e teclas presas!
+    install_input_safety_panic_hook();
     // DPI Awareness Per-Monitor V2: captura e coordenadas sempre em pixels físicos reais (125%/150% ok)
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -950,7 +955,8 @@ async fn handle_session(
     let keyframe_req = Arc::new(AtomicBool::new(true));
     let perms = Arc::new(Mutex::new(PermissionSet::default()));
 
-    // Em Relay 443 começamos em 720p30 suave (usuário pode subir p/ 1080p na barra do viewer)
+    // Em LAN Direta o padrão é resolução nativa (1080p60+ sem reduzir p/ 720p); em Relay 443 usamos 720p30 econômico
+    let is_lan = matches!(path, TransportPath::LanQuic | TransportPath::LanTcpTls);
     let init_preset = if path.is_relay() {
         QualityPreset::Hd720
     } else {
@@ -958,20 +964,21 @@ async fn handle_session(
             Some(2160) => QualityPreset::Uhd4K,
             Some(1440) => QualityPreset::Qhd2K,
             Some(720) => QualityPreset::Hd720,
-            Some(_) => QualityPreset::Fhd1080,
-            None => QualityPreset::Auto,
+            Some(1080) => QualityPreset::Fhd1080,
+            _ => QualityPreset::Auto,
         }
     };
     let init_fps_target = if path.is_relay() {
         FpsTarget::Fps30
     } else {
-        FpsTarget::Max(cfg.fps as u16)
+        FpsTarget::Fps60
     };
     let adaptive = Arc::new(Mutex::new(AdaptiveController::new(
         init_preset,
         init_fps_target,
         PriorityMode::Fluidity,
     )));
+    let user_explicit_preset = Arc::new(AtomicBool::new(false));
 
     // 1) Task de comandos de controle vindos do Viewer
     let sender_ctrl = link.sender.clone();
@@ -981,6 +988,7 @@ async fn handle_session(
     let perm_ctrl = perms.clone();
     let guard_ctrl = guard.clone();
     let run_ctrl = running.clone();
+    let explicit_ctrl = user_explicit_preset.clone();
     let mut ctrl_rx = link.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
         while run_ctrl.load(Ordering::Relaxed) {
@@ -994,6 +1002,7 @@ async fn handle_session(
                     fps,
                     priority,
                 }) => {
+                    explicit_ctrl.store(preset != QualityPreset::Auto, Ordering::Relaxed);
                     abr_ctrl.lock().await.update_preferences(preset, fps, priority);
                     kf_ctrl.store(true, Ordering::Relaxed);
                 }
@@ -1112,22 +1121,28 @@ async fn handle_session(
         }
     });
 
-    // 5) Thread de encode de vídeo (perfil econômico em Relay 443; alto bitrate na LAN direta)
-    let is_lan = matches!(path, TransportPath::LanQuic | TransportPath::LanTcpTls);
+    // 5) Thread de encode de vídeo (perfil econômico em Relay 443; resolução nativa 1080p60+ na LAN direta)
     let mut cur_target = adaptive.lock().await.step(NetworkTelemetry {
         rtt_ms: if path.is_relay() { 45.0 } else if is_lan { 1.5 } else { 25.0 },
         loss_ratio: 0.0,
         encode_ms: 2.0,
     });
+    let init_mh = if is_lan && !user_explicit_preset.load(Ordering::Relaxed) {
+        None // LAN Direta em Auto envia a resolução NATIVA completa do monitor (nunca reduz para 720p!)
+    } else if path.is_relay() {
+        Some(720)
+    } else {
+        cur_target.max_height
+    };
     let init_bps = if path.is_relay() {
         1_500_000
     } else if is_lan {
-        10_000_000
+        12_000_000
     } else {
         (cfg.bitrate_kbps * 1000).min(8_000_000)
     };
     let enc_params = Arc::new(std::sync::Mutex::new((
-        cur_target.max_height,
+        init_mh,
         cur_target.target_fps,
         cur_target.quant_step,
         init_bps,
@@ -1235,12 +1250,17 @@ async fn handle_session(
                     _ => 1_100_000,
                 }
                 .min(max_cap);
-                let mh = if path.is_relay() {
+                let mh = if path.is_relay() && !user_explicit_preset.load(Ordering::Relaxed) {
                     Some(cur_target.max_height.unwrap_or(720).min(720))
+                } else if is_lan && !user_explicit_preset.load(Ordering::Relaxed) && loss_est == 0.0 {
+                    // Na LAN direta sem perda, Auto NUNCA reduz abaixo da resolução nativa (>= 1080p)
+                    None
+                } else if is_lan && !user_explicit_preset.load(Ordering::Relaxed) {
+                    Some(cur_target.max_height.unwrap_or(1080).max(1080))
                 } else {
                     cur_target.max_height
                 };
-                let tfps = if path.is_relay() {
+                let tfps = if path.is_relay() && !user_explicit_preset.load(Ordering::Relaxed) {
                     cur_target.target_fps.min(30)
                 } else {
                     cur_target.target_fps
@@ -1285,6 +1305,8 @@ async fn handle_session(
     ctrl_task.abort();
     owner_mon_task.abort();
     input_task.abort();
+    drop(_hook);
+    emergency_unhook_and_release_keys();
     let _ = cap_thread.join();
     let _ = enc_thread.join();
     Ok(())

@@ -29,12 +29,24 @@
 
   let pixCopied = $state(false);
   let updBusy = $state(false);
+  let updProgress = $state<{ phase: string; percent: number; message: string } | null>(null);
 
-  async function runUpd(fn: () => Promise<void>): Promise<void> {
+  async function runUpd(fn: () => Promise<void>, pollProgress = false): Promise<void> {
     updBusy = true;
+    let iv: ReturnType<typeof setInterval> | null = null;
+    if (pollProgress) {
+      updProgress = { phase: 'starting', percent: 10, message: 'Iniciando kaze-updater.exe...' };
+      iv = setInterval(async () => {
+        try {
+          const res = await fetch('/api/update/progress');
+          if (res.ok) updProgress = await res.json();
+        } catch {}
+      }, 450);
+    }
     try {
       await fn();
     } finally {
+      if (iv) clearInterval(iv);
       updBusy = false;
     }
   }
@@ -149,7 +161,7 @@
     </section>
 
     <section class="box">
-      <h3>Atualizações Automáticas (GitHub · pureza-discord/Kaze-Link)</h3>
+      <h3>Atualizações Automáticas (GitHub · pureza-discord/kaze-remote)</h3>
       {#if updateStatus}
         <div class="upd-row">
           <div>
@@ -197,7 +209,7 @@
                 <button
                   class="primary"
                   disabled={updBusy || updateStatus.session_active}
-                  onclick={() => void runUpd(() => onApplyUpdate('now'))}
+                  onclick={() => void runUpd(() => onApplyUpdate('now'), true)}
                 >
                   Atualizar agora
                 </button>
@@ -206,6 +218,11 @@
                 </button>
               {/if}
             </div>
+            {#if updProgress && updProgress.percent > 0}
+              <div class="dim" style="font-size:11px;margin-top:6px">
+                Progresso: <strong class="mono">{updProgress.percent}%</strong> — {updProgress.message}
+              </div>
+            {/if}
             {#if updateStatus.session_active}
               <div class="gold" style="font-size:11px;margin-top:6px">
                 Sessão remota ativa: a aplicação imediata fica bloqueada até você encerrar a sessão.

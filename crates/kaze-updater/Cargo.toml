@@ -1,0 +1,12 @@
+[package]
+name = "kaze-updater"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+kaze-features = { path = "../kaze-features" }
+kaze-input = { path = "../kaze-input" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

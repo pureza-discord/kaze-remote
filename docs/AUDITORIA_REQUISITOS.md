@@ -1,4 +1,4 @@
-# Auditoria Função por Função — Kaze Link v1.0.2 (Fase 3)
+# Auditoria Função por Função — Kaze Link v1.0.4 (Fase 3)
 
 Regra desta auditoria: **nenhuma função é declarada "validada em 2 máquinas" sem teste real Desktop ↔ Notebook com logs enviados pelo usuário.** Tudo que não estiver confiável permanece **oculto** na interface até a Fase 2 ser validada.
 
@@ -12,7 +12,10 @@ Regra desta auditoria: **nenhuma função é declarada "validada em 2 máquinas"
 | **Listeners `0.0.0.0` + `[::]` (UDP 45891 + TCP 45892)** | **Funciona localmente** | `kaze-host` abre UDP 45891 + TCP 45892 em IPv4 e IPv6 (melhor esforço) e expõe na UI e em `host-status.json` | Verificável via botão `Diagnosticar conexão` e `scripts/diagnose.ps1` |
 | **Diagnóstico integrado (`✓/✗`) + `scripts/diagnose.ps1`** | **Funciona** | `POST /api/diagnose` (7 verificações reais) + execução de `scripts/diagnose.ps1` | Gera relatório `kaze-diagnostico-<PC>.txt` com saúde, portas, firewall e logs |
 | **Host visível + Popup sempre-no-topo ("X quer conectar" Aceitar/Recusar)** | **Funciona localmente; aguarda teste 2 PCs** | `MessageBoxW(MB_YESNO \| MB_TOPMOST \| MB_SETFOREGROUND)` em corrida com banner da UI web | `crates/kaze-host/src/main.rs` (`spawn_native_approval_popup`) |
-| **Bandeja do sistema + "Sair completamente" + Instância única** | **Funciona** | `CreateMutexW`, remoção explícita do ícone `NIM_DELETE` antes de `exit(0)`, `taskkill` de `kaze-host`/`kaze-viewer` + Edge isolado `ui-profile` | Modal no botão `Sair` ("Minimizar para a bandeja" vs "Sair completamente") |
+| **Segurança de entrada local (hooks lock-free + watchdog + liberação de teclas)** | **Funciona (provado em kill forçado)** | `priority_hook_starts_pumps_and_unhooks_cleanly_on_drop` + `scripts/test-v104-safety-and-updater.ps1` matando `kaze-app`/`kaze-host` à força | 0 zumbis (Job Object) + 0 modificadores presos (`GetAsyncKeyState = 0`) |
+| **Atualizador independente `kaze-updater.exe` + relançamento + `update.log`** | **Funciona (provado em sandbox com Host + Viewer abertos)** | `scripts/test-v104-safety-and-updater.ps1` atualizando com `kaze-app` (Host) + `kaze-viewer` abertos | `update.log` comprovando Ed25519+SHA-256, backup, `/VERYSILENT`, `--self-check` e relançamento automático |
+| **Barra do Viewer clicável com menus + Pedido x Entregue + LAN 1080p60 nativa** | **Funciona localmente; aguarda validação 2 PCs** | Menus popup Win32 reais (Resolução, FPS, Prioridade, Escala, Monitor, Áudio, Tentar Direta) + `letterbox_fit_preserves_aspect_and_maps_mouse_accurately` | `crates/kaze-viewer/src/main.rs` |
+| **Bandeja do sistema + "Sair completamente" + Instância única auto-recuperável** | **Funciona** | `CreateMutexW` + HTTP 200 ping (encerra zumbi se não responder) + Job Object (`KILL_ON_JOB_CLOSE`) + `NIM_DELETE` | Zero processos zumbi após kill forçado |
 | **Viewer nativo (abre na hora, etapas, Cancelar, Tela cheia F11, barra auto-oculta)** | **Funciona localmente; aguarda teste 2 PCs** | Compilação release sem console (`windows_subsystem = "windows"`), ícone embutido `.ico` | `crates/kaze-viewer/src/main.rs` |
 | **Home minimalista (2 cartões grandes, sem jargão técnico)** | **Funciona** | Build Svelte 5 `vite build` (`1.85 s`, zero erros) embutido em `kaze-app.exe` | Cartões "Controlar outro PC" e "Permitir acesso a este PC" |
 | **Descoberta automática na LAN (sem digitar IP/MAC)** | **Funciona localmente; aguarda teste LAN 2 PCs** | Beacon UDP 45890 (`run_lan_beacon_responder` / `scan_lan_peers`) acionado ao abrir Início/PCs | `HomeView.svelte` e `DevicesView.svelte` |

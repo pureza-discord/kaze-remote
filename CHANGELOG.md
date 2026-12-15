@@ -4,6 +4,29 @@ Todas as entregas notáveis deste projeto serão registradas aqui, etapa por eta
 
 ---
 
+## [1.0.4] - 2026-12-15
+
+### Corrigido (Segurança Crítica de Entrada Local, Processos Zumbi, Updater Separado e Menus)
+- **0. Segurança da Entrada Local (`crates/kaze-input/src/lib.rs`, `kaze-host`):**
+  - Hooks `WH_KEYBOARD_LL` e `WH_MOUSE_LL` reescritos para serem **100% lock-free** (apenas atomics + `GetTickCount64`, zero Mutex, zero I/O, zero rede), sempre retornando `CallNextHookEx`.
+  - Adicionado **watchdog dedicado** (`kaze-hook-watchdog`): se o message loop do hook ficar sem heartbeat por > 1 s, chama `UnhookWindowsHookEx` automaticamente.
+  - Adicionado `install_input_safety_panic_hook()` + rastreamento de teclas remotas seguradas + **`release_stuck_modifier_keys()`** (solta `Ctrl`/`Alt`/`Shift`/`Win` em encerramento normal, desconexão, panic ou kill forçado) — **o teclado local do usuário jamais fica travado**.
+- **1. Zero Processos Zumbi & Instância Única Auto-Recuperável (`crates/kaze-app/src/main.rs`):**
+  - Win32 **Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)** anexando todos os processos filhos (`kaze-host.exe`, `kaze-viewer.exe`) ao `kaze-app.exe`.
+  - Instância única verifica resposta real `HTTP 200` do app anterior; se a instância antiga estiver travada/zumbi, encerra-a automaticamente e assume — clicar no ícone **sempre abre ou foca o app**.
+- **2. Atualizador Independente `kaze-updater.exe` (`crates/kaze-updater`):**
+  - Binário dedicado empacotado no instalador e no ZIP portátil.
+  - Verifica Ed25519 + SHA-256, grava log detalhado em **`%APPDATA%\KazeLink\logs\update.log`** e progresso em `update-progress.json`, encerra todos os processos Kaze (liberando modificadores de teclado), cria backup, instala em `/VERYSILENT`, valida `--self-check`, faz **rollback automático** em caso de falha e **relança automaticamente o `kaze-app.exe`** (e o Host em segundo plano via `--auto-start-host` se estava ativo!).
+- **3. Barra do Viewer 100% Clicável com Menus + "Pedido x Entregue" + LAN 1080p60 Nativa (`kaze-viewer`, `kaze-host`):**
+  - Menus popup Win32 reais na barra do Viewer: **Resolução** (`Auto`, `4K`, `2K`, `1080p`, `720p`), **FPS** (`30`, `60`, `Máx`), **Prioridade** (`Fluidez` / `Nitidez`), **Escala** (`Ajustar` / `100%` / `Tela Cheia`), **Monitor** (lista real), **Áudio** (`ON/OFF`), **Tentar Direta** e **Desconectar**.
+  - HUD exibe **`Pedido x Entregue`** e o motivo de qualquer diferença (Relay, limite de encoder ou monitor).
+  - Na LAN direta, o modo `Auto` usa **resolução nativa do monitor (`1080p60+`, `12 Mbps`)** sem jamais rebaixar para `720p` sem motivo.
+- **4. Diagnóstico do motivo LAN no Relay & Alternativas de Internet:**
+  - Banner do Relay exibe exatamente por que a LAN direta falhou + botão **"Tentar Direta"**.
+  - Criado [`docs/INTERNET_RELAY_ALTERNATIVES.md`](./docs/INTERNET_RELAY_ALTERNATIVES.md) comparando IPv6 P2P, Oracle Cloud Always Free (UDP Relay São Paulo), Cloudflare TURN e VPS barata.
+
+---
+
 ## [1.0.3] - 2026-12-15
 
 ### Corrigido (Prioridade 1 — LAN Direta, Adaptadores Virtuais e Ordem de Rotas)

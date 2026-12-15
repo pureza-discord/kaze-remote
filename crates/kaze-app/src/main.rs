@@ -10,9 +10,11 @@ include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 mod tray;
 
 use std::net::{IpAddr, SocketAddr};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,10 +52,47 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+static CHILD_JOB_RAW: AtomicIsize = AtomicIsize::new(0);
+
+/// Cria um Win32 Job Object com `KILL_ON_JOB_CLOSE`: garante no kernel que TODOS os processos
+/// filhos (`kaze-host`, `kaze-viewer`) morram junto com o `kaze-app`, sem jamais deixar zumbis.
+fn init_child_kill_job_object() {
+    unsafe {
+        if let Ok(job) = CreateJobObjectW(None, None) {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            CHILD_JOB_RAW.store(job.0 as isize, Ordering::SeqCst);
+        }
+    }
+}
+
+fn attach_child_to_job(child: &Child) {
+    let raw = CHILD_JOB_RAW.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(
+                HANDLE(raw as _),
+                HANDLE(child.as_raw_handle() as _),
+            );
+        }
+    }
+}
 
 static BUNDLED_DONATE_JSON: &[u8] = include_bytes!("../../../resources/donate/donate.json");
 static BUNDLED_DONATE_QR: &[u8] = include_bytes!("../../../resources/donate/qr-code.png");
@@ -220,6 +259,7 @@ fn ensure_bundled_donate(user_data: &PathBuf) -> PathBuf {
 async fn main() -> anyhow::Result<()> {
     let mut headless = false;
     let mut no_auto_check = false;
+    let mut auto_start_host = false;
     let mut port: u16 = 0;
     let mut deep_link_target: Option<String> = None;
     let mut update_manifest_url = std::env::var("KAZE_TEST_UPDATE_URL").ok();
@@ -251,6 +291,8 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         } else if a == "--headless" {
             headless = true;
+        } else if a == "--auto-start-host" {
+            auto_start_host = true;
         } else if a == "--no-auto-check" {
             no_auto_check = true;
         } else if a == "--port" {
@@ -275,28 +317,41 @@ async fn main() -> anyhow::Result<()> {
     let user_data = app_data_dir();
     let _ = std::fs::create_dir_all(&user_data);
 
-    // Instância única (ignorado em --headless usado por testes automatizados)
+    // Instância única auto-recuperável: se a instância anterior responder HTTP 200, foca e sai;
+    // se estiver travada/zumbi (não responde), encerra o zumbi e assume imediatamente!
     let _single_instance_mutex = if !headless {
         unsafe {
-            let handle = CreateMutexW(None, false, w!("Local\\KazeLinkSingleInstanceMutex")).ok();
+            let mut handle = CreateMutexW(None, false, w!("Local\\KazeLinkSingleInstanceMutex")).ok();
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let existing_url = std::fs::read_to_string(user_data.join("app-url.txt"))
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                if let Some(target) = deep_link_target.as_deref() {
+                let ping_ok = if let Some(target) = deep_link_target.as_deref() {
                     let payload = serde_json::json!({ "target": target }).to_string();
-                    let _ = post_local_api(&existing_url, "/api/viewer/connect", &payload).await;
+                    post_local_api(&existing_url, "/api/viewer/connect", &payload).await.is_ok()
                 } else {
-                    let _ = post_local_api(&existing_url, "/api/window/focus", "{}").await;
+                    post_local_api(&existing_url, "/api/window/focus", "{}").await.is_ok()
+                };
+                if ping_ok {
+                    return Ok(());
                 }
-                return Ok(());
+                append_log(
+                    "kaze-app",
+                    "WARN",
+                    "Instância anterior não respondeu ao focus (zumbi) — encerrando processos antigos e assumindo!",
+                );
+                kill_other_kaze_app_instances(&user_data);
+                std::thread::sleep(Duration::from_millis(350));
+                handle = CreateMutexW(None, false, w!("Local\\KazeLinkSingleInstanceMutex")).ok();
             }
             handle
         }
     } else {
         None
     };
+
+    init_child_kill_job_object();
 
     let id = DeviceIdentity::load_or_create(&user_data.join("identity.json"))
         .unwrap_or_else(|_| DeviceIdentity::generate());
@@ -359,10 +414,20 @@ async fn main() -> anyhow::Result<()> {
 
     println!("KAZE_APP_URL={url}");
 
+    if auto_start_host {
+        let mut g = rt.lock().await;
+        if g.host_child.is_none() {
+            g.host_child = spawn_host_child(&g);
+            append_log("kaze-app", "INFO", "Host reiniciado automaticamente (--auto-start-host)");
+        }
+    }
+
     if let Some(target) = deep_link_target {
         let sig = rt.lock().await.app_state.settings.signaling_url.clone();
         let viewer = sibling_exe("kaze-viewer.exe");
-        let _ = Command::new(viewer).arg(&target).arg("--signal-url").arg(&sig).spawn();
+        if let Ok(ch) = Command::new(viewer).arg(&target).arg("--signal-url").arg(&sig).spawn() {
+            attach_child_to_job(&ch);
+        }
     }
 
     if !headless {
@@ -1151,11 +1216,14 @@ async fn handle_api(
                 let sig_url = g.app_state.settings.signaling_url.clone();
                 let viewer_exe = sibling_exe("kaze-viewer.exe");
                 append_log("kaze-app", "INFO", &format!("Abrindo viewer para '{target}' via '{sig_url}'"));
-                let _ = Command::new(viewer_exe)
+                if let Ok(ch) = Command::new(viewer_exe)
                     .arg(&target)
                     .arg("--signal-url")
                     .arg(&sig_url)
-                    .spawn();
+                    .spawn()
+                {
+                    attach_child_to_job(&ch);
+                }
                 (
                     "200 OK",
                     "application/json",
@@ -1182,8 +1250,17 @@ async fn handle_api(
             )
         }
         ("GET", "/api/update/status") => {
-            let dto = build_update_dto(&g, host_running);
+            let active_sess = host_running
+                && read_host_status(&g.user_data)
+                    .map(|s| s.state == "connected")
+                    .unwrap_or(false);
+            let dto = build_update_dto(&g, active_sess);
             ("200 OK", "application/json", serde_json::to_vec(&dto).unwrap())
+        }
+        ("GET", "/api/update/progress") => {
+            let raw = std::fs::read_to_string(g.user_data.join("update-progress.json"))
+                .unwrap_or_else(|_| r#"{"phase":"idle","percent":0,"message":"","done":false,"ok":true}"#.into());
+            ("200 OK", "application/json", raw.into_bytes())
         }
         ("POST", "/api/update/channel") => {
             if let Ok(req) = serde_json::from_slice::<ChannelReq>(body) {
@@ -1287,11 +1364,15 @@ async fn handle_api(
             }
         }
         ("POST", "/api/update/apply") => {
-            if host_running {
+            let active_sess = host_running
+                && read_host_status(&g.user_data)
+                    .map(|s| s.state == "connected")
+                    .unwrap_or(false);
+            if active_sess {
                 return (
                     "409 Conflict",
                     "text/plain",
-                    b"Sessao ativa em andamento: aguarde o encerramento ou escolha Aplicar ao fechar.".to_vec(),
+                    b"Sessao ativa conectada em andamento: encerre a sessao ou escolha Aplicar ao fechar.".to_vec(),
                 );
             }
             let Ok(req) = serde_json::from_slice::<ApplyReq>(body) else {
@@ -1309,44 +1390,22 @@ async fn handle_api(
             let Some(manifest) = g.update_state.available.clone() else {
                 return ("400 Bad Request", "text/plain", b"manifesto ausente".to_vec());
             };
-            let install_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                .unwrap_or_else(|| PathBuf::from("."));
-            let user_data = g.user_data.clone();
-            let pk = g.update_pubkey.clone().unwrap_or_default();
-            let helper_manifest = user_data.join("updates").join("pending-manifest.json");
-            let _ = std::fs::write(&helper_manifest, serde_json::to_vec(&manifest).unwrap_or_default());
-            let helper_exe = std::env::temp_dir().join("kaze-updater-helper.exe");
-            let self_exe = std::env::current_exe().unwrap_or_else(|_| install_dir.join("kaze-app.exe"));
-            let copy_ok = std::fs::copy(&self_exe, &helper_exe).is_ok();
+            let relaunch_host = host_running;
+            let spawned = launch_external_updater(&g, &setup_str, &manifest, relaunch_host);
             drop(g);
 
-            if copy_ok {
-                const DETACHED_PROCESS: u32 = 0x0000_0008;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let spawn_res = Command::new(&helper_exe)
-                    .arg("--apply-helper")
-                    .arg(&setup_str)
-                    .arg(&helper_manifest)
-                    .arg(&install_dir)
-                    .arg(&user_data)
-                    .arg(&pk)
-                    .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-                    .spawn();
-                if spawn_res.is_ok() {
-                    return (
-                        "202 Accepted",
-                        "application/json",
-                        serde_json::to_vec(&serde_json::json!({
-                            "applying": true,
-                            "message": "Aplicando atualizacao verificada com protecao de rollback..."
-                        }))
-                        .unwrap(),
-                    );
-                }
+            if spawned {
+                return (
+                    "202 Accepted",
+                    "application/json",
+                    serde_json::to_vec(&serde_json::json!({
+                        "applying": true,
+                        "message": "kaze-updater.exe iniciado! O Kaze Link será atualizado e reaberto automaticamente."
+                    }))
+                    .unwrap(),
+                );
             }
-            ("500 Internal Server Error", "text/plain", b"falha ao iniciar helper de atualizacao".to_vec())
+            ("500 Internal Server Error", "text/plain", b"falha ao iniciar kaze-updater.exe".to_vec())
         }
         ("POST", "/api/update/dismiss-whats-new") => {
             if let Some(wn) = g.update_state.whats_new.as_mut() {
@@ -1371,7 +1430,7 @@ fn spawn_host_child(g: &AppRuntime) -> Option<Child> {
             g.access_code, g.permanent_id, g.app_state.settings.signaling_url
         ),
     );
-    Command::new(host_exe)
+    let child = Command::new(host_exe)
         .arg("--code")
         .arg(&g.access_code)
         .arg("--permanent-id")
@@ -1384,7 +1443,11 @@ fn spawn_host_child(g: &AppRuntime) -> Option<Child> {
         .arg(g.app_state.settings.owner_hold_ms.to_string())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .ok()
+        .ok();
+    if let Some(ref c) = child {
+        attach_child_to_job(c);
+    }
+    child
 }
 
 fn build_update_dto(g: &AppRuntime, session_active: bool) -> UpdateStatusDto {
@@ -1444,7 +1507,7 @@ async fn post_local_api(base_url: &str, path: &str, json_body: &str) -> Result<(
         .trim_start_matches("http://")
         .trim_end_matches('/');
     let addr: SocketAddr = stripped.parse().map_err(|_| ())?;
-    let mut s = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+    let mut s = tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(addr))
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;
@@ -1452,8 +1515,79 @@ async fn post_local_api(base_url: &str, path: &str, json_body: &str) -> Result<(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
         json_body.len()
     );
-    let _ = s.write_all(req.as_bytes()).await;
-    Ok(())
+    tokio::time::timeout(Duration::from_millis(1200), s.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let mut resp = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_millis(1500), s.read(&mut resp))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let head = String::from_utf8_lossy(&resp[..n]);
+    if head.contains(" 200 ") || head.contains(" 202 ") {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// Inicia o `kaze-updater.exe` isolado em `%TEMP%` (com fallback para `--apply-helper`).
+fn launch_external_updater(
+    g: &AppRuntime,
+    setup_str: &str,
+    manifest: &UpdateManifest,
+    relaunch_host: bool,
+) -> bool {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(g.user_data.join("updates"));
+    let helper_manifest = g.user_data.join("updates").join("pending-manifest.json");
+    let _ = std::fs::write(&helper_manifest, serde_json::to_vec(manifest).unwrap_or_default());
+
+    let updater_src = install_dir.join("kaze-updater.exe");
+    let updater_run = std::env::temp_dir().join("kaze-updater-run.exe");
+    if updater_src.exists() && std::fs::copy(&updater_src, &updater_run).is_ok() {
+        let mut cmd = Command::new(&updater_run);
+        cmd.arg("--setup")
+            .arg(setup_str)
+            .arg("--manifest")
+            .arg(&helper_manifest)
+            .arg("--install-dir")
+            .arg(&install_dir)
+            .arg("--data-dir")
+            .arg(&g.user_data);
+        if let Some(ref pk) = g.update_pubkey {
+            cmd.arg("--pubkey").arg(pk);
+        }
+        if relaunch_host {
+            cmd.arg("--relaunch-host");
+        }
+        if cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW).spawn().is_ok() {
+            return true;
+        }
+    }
+
+    // Fallback seguro: copia o próprio kaze-app.exe como helper
+    let helper_exe = std::env::temp_dir().join("kaze-updater-helper.exe");
+    let self_exe = std::env::current_exe().unwrap_or_else(|_| install_dir.join("kaze-app.exe"));
+    if std::fs::copy(&self_exe, &helper_exe).is_ok() {
+        return Command::new(&helper_exe)
+            .arg("--apply-helper")
+            .arg(setup_str)
+            .arg(&helper_manifest)
+            .arg(&install_dir)
+            .arg(&g.user_data)
+            .arg(g.update_pubkey.as_deref().unwrap_or_default())
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok();
+    }
+    false
 }
 
 fn maybe_launch_on_exit_update(g: &AppRuntime) {
@@ -1466,30 +1600,35 @@ fn maybe_launch_on_exit_update(g: &AppRuntime) {
     let Some(manifest) = g.update_state.available.as_ref() else {
         return;
     };
-    let install_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let helper_manifest = g.user_data.join("updates").join("pending-manifest.json");
-    let _ = std::fs::write(&helper_manifest, serde_json::to_vec(manifest).unwrap_or_default());
-    let helper_exe = std::env::temp_dir().join("kaze-updater-helper.exe");
-    let self_exe = std::env::current_exe().unwrap_or_else(|_| install_dir.join("kaze-app.exe"));
-    if std::fs::copy(&self_exe, &helper_exe).is_ok() {
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new(&helper_exe)
-            .arg("--apply-helper")
-            .arg(setup_str)
-            .arg(&helper_manifest)
-            .arg(&install_dir)
-            .arg(&g.user_data)
-            .arg(g.update_pubkey.as_deref().unwrap_or_default())
-            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-            .spawn();
-    }
+    let _ = launch_external_updater(g, setup_str, manifest, g.host_child.is_some());
 }
 
-/// Encerra TODOS os processos auxiliares do Kaze Link (`kaze-host`, `kaze-viewer` e janela UI Edge isolada).
+/// Encerra instâncias zumbis anteriores de `kaze-app.exe` (exceto o PID atual) + `kaze-host.exe`.
+fn kill_other_kaze_app_instances(user_data: &PathBuf) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let my_pid = std::process::id();
+    let _ = std::fs::remove_file(user_data.join("app-url.txt"));
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "kaze-host.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &format!(
+                "Get-Process kaze-app -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {my_pid} }} | Stop-Process -Force -ErrorAction SilentlyContinue"
+            ),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    kaze_input::release_stuck_modifier_keys();
+}
+
+/// Encerra TODOS os processos auxiliares do Kaze Link (`kaze-host`, `kaze-viewer` e janela UI Edge isolada)
+/// e garante que nenhuma tecla modificadora ficou presa no Windows.
 fn cleanup_all_kaze_processes(user_data: &PathBuf) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::fs::remove_file(user_data.join("app-url.txt"));
@@ -1501,7 +1640,6 @@ fn cleanup_all_kaze_processes(user_data: &PathBuf) {
         .args(["/F", "/IM", "kaze-viewer.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    // Encerra apenas as janelas do Edge abertas com o perfil isolado do Kaze Link (nunca o Edge pessoal do usuário)
     let _ = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -1512,6 +1650,7 @@ fn cleanup_all_kaze_processes(user_data: &PathBuf) {
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
+    kaze_input::release_stuck_modifier_keys();
 }
 
 /// Proteção contra DNS Rebinding e CSRF na API HTTP local do `kaze-app`.
