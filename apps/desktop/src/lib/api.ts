@@ -63,6 +63,7 @@ export interface PendingPeerInfo {
   device_name: string;
   fingerprint: string;
   remote_addr: string;
+  transport_path?: string;
   requested_at_unix: number;
 }
 
@@ -70,6 +71,7 @@ export interface ConnectedPeerInfo {
   device_name: string;
   fingerprint: string;
   remote_addr: string;
+  transport_path?: string;
   connected_at_unix: number;
   control_state: string;
 }
@@ -80,6 +82,8 @@ export interface HostStatusSnapshot {
   access_code: string;
   permanent_id: string;
   bind_port: number;
+  tcp_port?: number;
+  ipv6_listening?: boolean;
   lan_addrs: string[];
   public_addr: string | null;
   nat_type: string;
@@ -92,6 +96,19 @@ export interface HostStatusSnapshot {
   connected_peer: ConnectedPeerInfo | null;
   last_event: string;
   updated_at_unix: number;
+}
+
+export interface DiagCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface DiagnosePayload {
+  ok: boolean;
+  summary: string;
+  checks: DiagCheckItem[];
 }
 
 export interface RemoteFriendRequest {
@@ -213,6 +230,8 @@ export const api = {
     }),
   allowFirewall: () => req<{ ok: boolean; message: string }>('/api/firewall/allow', { method: 'POST' }),
   openLogsFolder: () => req<{ ok: boolean }>('/api/logs/open', { method: 'POST' }),
+  diagnose: () => req<DiagnosePayload>('/api/diagnose', { method: 'POST' }),
+  quitApp: () => req<{ quitting: boolean }>('/api/app/quit', { method: 'POST' }),
   probeTarget: (target: string) =>
     req<{ ok: boolean; mode: string; message: string }>('/api/probe', {
       method: 'POST',

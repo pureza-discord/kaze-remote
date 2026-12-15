@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { Activity, HeartHandshake, Home, Laptop, Settings, Users } from '../lib/icons';
+  import { HeartHandshake, Home, Laptop, Settings, Users } from '../lib/icons';
 
-  export type ScreenId = 'home' | 'devices' | 'friends' | 'session' | 'settings' | 'donate';
+  export type ScreenId = 'home' | 'devices' | 'friends' | 'settings' | 'donate';
 
   let {
     screen = $bindable<ScreenId>(),
@@ -30,11 +30,6 @@
     <Users size={16} />
     <span>Amigos</span>
     {#if friendsOnline > 0}<span class="badge accent mono">{friendsOnline}</span>{/if}
-  </button>
-
-  <button class="nav-btn" class:active={screen === 'session'} onclick={() => (screen = 'session')}>
-    <Activity size={16} />
-    <span>Sessão</span>
   </button>
 
   <div class="spacer"></div>

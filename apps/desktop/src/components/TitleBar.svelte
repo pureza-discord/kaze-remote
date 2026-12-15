@@ -1,22 +1,27 @@
 <script lang="ts">
-  import { Shield, Zap } from '../lib/icons';
+  import { Power, Shield } from '../lib/icons';
   import KazeLinkLogo from './KazeLinkLogo.svelte';
 
   let {
     hostRunning,
-    hwEncoder,
-    language,
+    hostState = 'paused',
     updateAvailableVer = null,
-    onToggleLang,
     onOpenUpdates,
+    onRequestClose,
   }: {
     hostRunning: boolean;
-    hwEncoder: string;
-    language: string;
+    hostState?: string;
     updateAvailableVer?: string | null;
-    onToggleLang: () => void;
     onOpenUpdates?: () => void;
+    onRequestClose?: () => void;
   } = $props();
+
+  const statusText = $derived.by(() => {
+    if (!hostRunning) return 'Pausado';
+    if (hostState === 'connected') return 'Conectado';
+    if (hostState === 'awaiting_approval') return 'Pedido recebido';
+    return 'Ouvindo';
+  });
 </script>
 
 <header class="titlebar">
@@ -29,23 +34,24 @@
   <div class="spacer"></div>
   <div class="right">
     {#if updateAvailableVer}
-      <button class="pill-mini upd" onclick={onOpenUpdates} title="Nova versão disponível no GitHub">
+      <button class="pill-mini upd" onclick={onOpenUpdates} title="Nova versão pronta para atualizar">
         <span class="dot" style="background:var(--ok)"></span>
-        v{updateAvailableVer} disponível
+        Atualizar para v{updateAvailableVer}
       </button>
     {/if}
-    <span class="pill-mini" title="Criptografia ponta-a-ponta TLS 1.3 + Ed25519">
-      <Shield size={11} /> E2EE
-    </span>
-    <span class="pill-mini" title="Encoder de hardware detectado">
-      <Zap size={11} /> {hwEncoder}
+    <span class="pill-mini" title="Conexão criptografada de ponta a ponta">
+      <Shield size={11} /> Seguro
     </span>
     <span class="pill-mini" class:live={hostRunning}>
       <span class="dot" style="background:{hostRunning ? 'var(--ok)' : 'var(--text-3)'}"></span>
-      {hostRunning ? 'Host Ativo' : 'Pronto'}
+      {statusText}
     </span>
-    <button class="pill-mini mono" onclick={onToggleLang}>
-      {language === 'en' ? 'EN' : 'PT-BR'}
+    <button
+      class="pill-mini close-btn"
+      onclick={onRequestClose}
+      title="Minimizar para a bandeja ou sair completamente"
+    >
+      <Power size={11} /> Sair
     </button>
   </div>
 </header>
@@ -66,8 +72,8 @@
   .spacer { flex: 1; }
   .right { display: flex; align-items: center; gap: 6px; }
   .pill-mini {
-    height: 22px;
-    padding: 0 8px;
+    height: 24px;
+    padding: 0 9px;
     font-size: 11px;
     display: inline-flex;
     align-items: center;
@@ -86,5 +92,9 @@
     border-color: color-mix(in srgb, var(--ok) 55%, var(--line));
     background: color-mix(in srgb, var(--ok) 14%, var(--bg-2));
     font-weight: 600;
+  }
+  .pill-mini.close-btn:hover {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
   }
 </style>

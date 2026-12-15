@@ -3,23 +3,29 @@
   import type { StatusPayload } from '../lib/api';
 
   let { status }: { status: StatusPayload | null } = $props();
+
+  const listenAddr = $derived.by(() => {
+    if (!status?.host_running) return 'Pronto para conectar';
+    const lan = status.host_status?.lan_addrs?.[0];
+    return lan ? `Ouvindo em ${lan}` : `Ouvindo na porta ${status.host_port}`;
+  });
 </script>
 
 <footer class="status">
   <span class="item ok">
-    <span class="dot" style="background: var(--ok)"></span>
-    {status?.host_running ? `Host QUIC :${status.host_port}` : 'LAN + P2P Prontos'}
+    <span class="dot" style="background: {status?.host_running ? 'var(--ok)' : 'var(--accent)'}"></span>
+    {listenAddr}
   </span>
   {#if status}
     <span class="item muted">Monitores: {status.monitors.length}</span>
-    <span class="item dim mono">FP {status.fingerprint}</span>
+    {#if status.host_status?.connected_peer?.transport_path}
+      <span class="item muted">Via {status.host_status.connected_peer.transport_path}</span>
+    {/if}
   {/if}
   <span class="spacer"></span>
   {#if status}
     <div class="health-cluster mono">
-      <span>CPU {status.cpu_pct.toFixed(1).replace('.', ',')}%</span>
-      <span class="sep"></span>
-      <span>RAM {status.ram_mb.toFixed(1)} MB</span>
+      <span>RAM {status.ram_mb.toFixed(0)} MB</span>
       {#if status.battery.has_battery && status.battery.percent !== null}
         <span class="sep"></span>
         <span class="bat" class:warn={status.battery.low_battery_alert}>
@@ -29,7 +35,7 @@
       {/if}
     </div>
   {/if}
-  <span class="dim">v{status?.version ?? '1.0.0'} · Made by taki</span>
+  <span class="dim">v{status?.version ?? '1.0.2'} · Made by taki</span>
 </footer>
 
 <style>

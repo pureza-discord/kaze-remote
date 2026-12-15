@@ -1,6 +1,24 @@
 <script lang="ts">
-  import { Check, Copy, HeartHandshake, Laptop, Link2, Play, RefreshCw, Share2, Shield, Square, Users } from '../lib/icons';
-  import { api, type AppStatePayload, type ShareInvitePayload, type StatusPayload } from '../lib/api';
+  import { onMount } from 'svelte';
+  import {
+    Activity,
+    Check,
+    Copy,
+    HeartHandshake,
+    Laptop,
+    Play,
+    RefreshCw,
+    Shield,
+    Square,
+    Users,
+  } from '../lib/icons';
+  import {
+    api,
+    type AppStatePayload,
+    type DiagnosePayload,
+    type LanPeerDto,
+    type StatusPayload,
+  } from '../lib/api';
 
   let {
     status,
@@ -8,7 +26,6 @@
     onRenewCode,
     onToggleHost,
     onConnect,
-    onInvite,
     onOpenDonate,
     onNotify,
   }: {
@@ -17,7 +34,6 @@
     onRenewCode: () => Promise<void>;
     onToggleHost: () => Promise<void>;
     onConnect: (target: string) => Promise<void>;
-    onInvite: () => Promise<ShareInvitePayload>;
     onOpenDonate: () => void;
     onNotify: (msg: string) => void;
   } = $props();
@@ -25,25 +41,48 @@
   let targetInput = $state('');
   let copiedCode = $state(false);
   let copiedPermId = $state(false);
-  let copiedLink = $state(false);
-  let shareBox = $state<ShareInvitePayload | null>(null);
-  let probeBusy = $state(false);
-  let probeResult = $state<{ ok: boolean; message: string } | null>(null);
+  let lanPeers = $state<LanPeerDto[]>([]);
+  let scanningLan = $state(false);
+  let diagBusy = $state(false);
+  let diagResult = $state<DiagnosePayload | null>(null);
 
   const hostStateLabel = $derived.by(() => {
     if (!status.host_running) return 'Pausado';
     switch (status.host_status?.state) {
       case 'incoming':
-        return 'Tentativa recebida...';
+        return 'Recebendo conexão...';
       case 'awaiting_approval':
-        return 'Pedindo aprovação!';
+        return 'Aguardando sua aprovação';
       case 'connected':
-        return `Conectado (${status.host_status.connected_peer?.device_name ?? 'Cliente'})`;
+        return `Conectado com ${status.host_status.connected_peer?.device_name ?? 'outro PC'}`;
       case 'error':
-        return 'Erro na porta/host';
+        return 'Erro ao ouvir';
       default:
-        return 'Aguardando conexão';
+        return 'Ouvindo';
     }
+  });
+
+  const hostListenLabel = $derived.by(() => {
+    if (!status.host_running) return 'Ative para receber conexões de qualquer rede';
+    const lan = status.host_status?.lan_addrs?.[0] ?? `0.0.0.0:${status.host_port}`;
+    const tcp = status.host_status?.tcp_port ?? 45892;
+    return `Ouvindo em ${lan} · TCP ${tcp} · Relay 443 pronto`;
+  });
+
+  async function refreshLan(): Promise<void> {
+    scanningLan = true;
+    try {
+      const r = await api.scanLanPeers();
+      lanPeers = r.peers;
+    } catch {
+      lanPeers = [];
+    } finally {
+      scanningLan = false;
+    }
+  }
+
+  onMount(() => {
+    void refreshLan();
   });
 
   async function copyTextSafe(text: string): Promise<void> {
@@ -71,29 +110,8 @@
   async function copyPermId(): Promise<void> {
     await copyTextSafe(status.permanent_id);
     copiedPermId = true;
-    onNotify(`ID permanente ${status.permanent_id} copiado!`);
+    onNotify(`ID ${status.permanent_id} copiado!`);
     setTimeout(() => (copiedPermId = false), 2000);
-  }
-
-  async function copyInviteLink(): Promise<void> {
-    try {
-      const inv = await onInvite();
-      shareBox = inv;
-      await copyTextSafe(inv.deep_link);
-      copiedLink = true;
-      onNotify('Link direto kazelink:// copiado!');
-      setTimeout(() => (copiedLink = false), 2200);
-    } catch (e) {
-      onNotify(`Erro ao gerar link: ${String(e)}`);
-    }
-  }
-
-  async function openShare(): Promise<void> {
-    try {
-      shareBox = shareBox ? null : await onInvite();
-    } catch (e) {
-      onNotify(`Erro ao abrir convite: ${String(e)}`);
-    }
   }
 
   function submitConnect(e: SubmitEvent): void {
@@ -102,16 +120,14 @@
     void onConnect(targetInput.trim());
   }
 
-  async function runProbe(): Promise<void> {
-    probeBusy = true;
-    probeResult = null;
+  async function runDiagnostics(): Promise<void> {
+    diagBusy = true;
     try {
-      const r = await api.probeTarget(targetInput.trim());
-      probeResult = { ok: r.ok, message: r.message };
-    } catch (err) {
-      probeResult = { ok: false, message: String(err) };
+      diagResult = await api.diagnose();
+    } catch (e) {
+      onNotify(`Falha ao diagnosticar: ${String(e)}`);
     } finally {
-      probeBusy = false;
+      diagBusy = false;
     }
   }
 
@@ -119,7 +135,7 @@
     const reqId = status.host_status?.pending_peer?.request_id;
     if (!reqId) return;
     await api.decideHostApproval(reqId, approved, viewOnly);
-    onNotify(approved ? (viewOnly ? 'Aprovado (Somente visualização)' : 'Conexão aprovada!') : 'Conexão recusada');
+    onNotify(approved ? (viewOnly ? 'Acesso liberado (só visualizar)' : 'Acesso liberado!') : 'Conexão recusada');
   }
 
   async function fixFirewall(): Promise<void> {
@@ -136,218 +152,207 @@
   {#if status.host_status?.pending_peer}
     <div class="box approval-banner">
       <div>
-        <strong>Pedido de conexão recebido!</strong>
-        <div class="dim" style="font-size:12px">
-          <span class="mono">{status.host_status.pending_peer.device_name}</span>
-          ({status.host_status.pending_peer.remote_addr}) deseja controlar este computador.
+        <strong style="font-size:15px">
+          {status.host_status.pending_peer.device_name} quer conectar a este PC
+        </strong>
+        <div class="dim" style="font-size:12px;margin-top:2px">
+          Origem: {status.host_status.pending_peer.remote_addr}
+          {#if status.host_status.pending_peer.transport_path}
+            · {status.host_status.pending_peer.transport_path}
+          {/if}
         </div>
       </div>
       <div class="btn-row">
-        <button class="primary" onclick={() => void decide(true, false)}>Aceitar Controle</button>
-        <button class="outline" onclick={() => void decide(true, true)}>Só Visualizar</button>
+        <button class="primary" onclick={() => void decide(true, false)}>Aceitar</button>
+        <button class="outline" onclick={() => void decide(true, true)}>Só ver</button>
         <button class="outline danger" onclick={() => void decide(false, false)}>Recusar</button>
       </div>
     </div>
   {/if}
 
-  <div class="grid-main">
-    <section class="box card-host">
-      <div class="card-head">
-        <span class="badge-tag">ESTE COMPUTADOR · HOST</span>
-        <span class="status-dot" class:on={status.host_running}>
-          <span
-            class="dot"
-            style="background:{status.host_status?.state === 'connected'
-              ? 'var(--ok)'
-              : status.host_status?.state === 'awaiting_approval'
-                ? 'var(--gold)'
-                : status.host_running
-                  ? 'var(--accent)'
-                  : 'var(--text-3)'}"
-          ></span>
-          {hostStateLabel}
-        </span>
-      </div>
-
-      <div class="perm-row">
-        <span class="dim" style="font-size:11px">Meu ID permanente (Amigos/PCs):</span>
-        <code class="mono perm-id">{status.permanent_id}</code>
-        <button class="pill" onclick={copyPermId}>
-          {#if copiedPermId}<Check size={12} /> Copiado{:else}<Copy size={12} /> Copiar ID{/if}
-        </button>
-      </div>
-
-      <div class="dim" style="font-size:11px;margin:8px 0 4px">Código temporário desta sessão:</div>
-      <div class="code-display mono">{status.access_code}</div>
-      <div class="dim sub-meta">
-        Criptografia E2EE ponta-a-ponta · Sem limite de tempo · {status.host_status?.last_event ?? 'Pronto'}
-      </div>
-
-      <div class="btn-row">
-        <button class="outline" onclick={copyCode}>
-          {#if copiedCode}<Check size={14} /> Copiado{:else}<Copy size={14} /> Copiar código{/if}
-        </button>
-        <button class="outline" onclick={onRenewCode} title="Gerar novo código">
-          <RefreshCw size={14} /> Renovar
-        </button>
-        <button class="outline" onclick={copyInviteLink}>
-          {#if copiedLink}<Check size={14} /> Link copiado{:else}<Link2 size={14} /> Link direto{/if}
-        </button>
-        <button class="outline" onclick={openShare}>
-          <Share2 size={14} /> Convidar
-        </button>
-      </div>
-
-      {#if shareBox}
-        <div class="share-panel">
-          <div class="dim" style="font-size:11px">Deep link &amp; Mensageiros</div>
-          <code class="mono link-val">{shareBox.deep_link}</code>
-          <div class="btn-row" style="margin-top:8px">
-            <a class="pill" href={shareBox.whatsapp_url} target="_blank" rel="noreferrer">WhatsApp</a>
-            <button
-              class="pill"
-              onclick={() => void navigator.clipboard?.writeText(shareBox?.discord_markdown ?? '')}
-            >
-              Copiar p/ Discord
-            </button>
-          </div>
-        </div>
-      {/if}
-
-      <div class="diag-box">
-        <div class="diag-row">
-          <span>Porta UDP {status.host_port}:</span>
-          <strong class="mono" style="color:{status.host_running ? 'var(--ok)' : 'var(--text-3)'}">
-            {status.host_running ? 'Aberta' : 'Pausada'}
-          </strong>
-        </div>
-        <div class="diag-row">
-          <span>Firewall Windows:</span>
-          {#if status.firewall_ok}
-            <strong style="color:var(--ok)">Permitido</strong>
-          {:else}
-            <button class="pill gold" onclick={() => void fixFirewall()}>
-              <Shield size={11} /> Liberar Firewall (UDP {status.host_port})
-            </button>
-          {/if}
-        </div>
-        <div class="diag-row">
-          <span>Sinalização HTTPS:</span>
-          <strong
-            style="color:{status.host_status?.signaling_ok ? 'var(--ok)' : 'var(--gold)'}"
-            title={status.host_status?.signaling_error ?? status.host_status?.signaling_url ?? ''}
-          >
-            {#if !status.host_running}
-              Ative o Host para testar
-            {:else if status.host_status?.signaling_ok}
-              Online ({status.host_status.signaling_latency_ms ?? 0} ms)
-            {:else}
-              Offline ({status.host_status?.signaling_error ?? 'ver Config'})
-            {/if}
-          </strong>
-        </div>
-        <div class="diag-row">
-          <span>IP LAN / NAT STUN:</span>
-          <span class="mono dim" style="font-size:11px">
-            {status.host_status?.lan_addrs?.[0] ?? '—'} · {status.host_status?.nat_type ?? '—'}
-          </span>
+  <div class="hero-grid">
+    <!-- CARTÃO 1: CONTROLAR OUTRO PC -->
+    <section class="box hero-card">
+      <div class="card-top">
+        <div>
+          <span class="eyebrow cyan">CONTROLAR OUTRO PC</span>
+          <h2>Acesse qualquer computador</h2>
         </div>
       </div>
 
-      <div class="host-footer">
-        <button class={status.host_running ? 'outline danger' : 'primary'} onclick={onToggleHost}>
-          {#if status.host_running}
-            <Square size={13} /> Parar Host
-          {:else}
-            <Play size={13} /> Ativar Host neste PC
-          {/if}
-        </button>
-        <button class="outline" onclick={() => void api.openLogsFolder()} title={status.logs_dir}>
-          Abrir pasta de logs
-        </button>
-      </div>
-    </section>
-
-    <section class="box card-connect">
-      <div class="card-head">
-        <span class="badge-tag cyan">CONECTAR REMOTAMENTE</span>
-      </div>
+      <p class="dim lead">
+        Digite o código ou o ID permanente do outro computador. A conexão escolhe automaticamente o melhor caminho (rede local, P2P ou Relay seguro).
+      </p>
 
       <form class="connect-form" onsubmit={submitConnect}>
         <input
           class="mono code-input"
           bind:value={targetInput}
-          placeholder="Código (KAZ-XXX-XXX), IP:porta ou kazelink://..."
+          placeholder="Código (ex.: 482-917) ou ID (KAZ-...)"
         />
-        <button type="submit" class="primary connect-btn" disabled={!targetInput.trim()}>
-          <Play size={14} /> Conectar
+        <button type="submit" class="primary big-btn" disabled={!targetInput.trim()}>
+          <Play size={15} /> Conectar
         </button>
       </form>
 
-      <div class="probe-row">
-        <button class="outline" disabled={probeBusy} onclick={() => void runProbe()}>
-          {probeBusy ? 'Testando...' : 'Testar porta / código'}
-        </button>
-        <span class="dim" style="font-size:11px">Suporta código, ID de amigo ou IP:45891</span>
+      <div class="quick-block">
+        <div class="quick-head">
+          <span class="quick-title"><Laptop size={13} /> Detectados na rede local</span>
+          <button class="link-btn" disabled={scanningLan} onclick={() => void refreshLan()}>
+            <RefreshCw size={11} /> {scanningLan ? 'Buscando...' : 'Atualizar'}
+          </button>
+        </div>
+        {#if lanPeers.length === 0}
+          <div class="dim empty">Nenhum outro PC com Kaze Link ativo encontrado na mesma rede Wi-Fi/cabo.</div>
+        {:else}
+          <div class="quick-list">
+            {#each lanPeers as p}
+              <button class="quick-item" onclick={() => void onConnect(p.addr)}>
+                <span class="dot" style="background:var(--ok)"></span>
+                <span class="q-name">{p.device_name}</span>
+                <span class="pill">Conectar</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
 
-      {#if probeResult}
-        <div class="probe-box" class:ok={probeResult.ok} class:err={!probeResult.ok}>
-          {probeResult.message}
-        </div>
-      {/if}
-
-      <div class="quick-section">
-        <div class="quick-title"><Laptop size={13} /> Meus Dispositivos</div>
-        {#if appState.devices.length === 0}
-          <div class="dim empty">Nenhum dispositivo salvo ainda. Cadastre seu notebook na aba PCs.</div>
-        {:else}
+      {#if appState.devices.length > 0 || appState.friends.length > 0}
+        <div class="quick-block">
+          <div class="quick-head">
+            <span class="quick-title"><Users size={13} /> Acesso rápido (Meus PCs e Amigos)</span>
+          </div>
           <div class="quick-list">
             {#each appState.devices as dev (dev.id)}
-              <button class="quick-item" onclick={() => void onConnect(dev.host_addr || dev.fingerprint)}>
+              <button class="quick-item" onclick={() => void onConnect(dev.fingerprint !== 'LAN-TRUSTED' ? dev.fingerprint : dev.host_addr)}>
                 <span class="dot" style="background:{dev.online ? 'var(--ok)' : 'var(--text-3)'}"></span>
                 <span class="q-name">{dev.name}</span>
-                <span class="dim mono q-addr">{dev.host_addr || dev.fingerprint}</span>
+                <span class="dim mono q-id">{dev.fingerprint !== 'LAN-TRUSTED' ? dev.fingerprint : dev.host_addr}</span>
               </button>
             {/each}
-          </div>
-        {/if}
-      </div>
-
-      <div class="quick-section">
-        <div class="quick-title"><Users size={13} /> Amigos</div>
-        {#if appState.friends.length === 0}
-          <div class="dim empty">Nenhum amigo adicionado ainda.</div>
-        {:else}
-          <div class="quick-list">
             {#each appState.friends as fr (fr.id)}
-              <button
-                class="quick-item"
-                onclick={() => void onConnect(fr.code_or_fp)}
-              >
+              <button class="quick-item" onclick={() => void onConnect(fr.code_or_fp)}>
                 <span class="dot" style="background:{fr.online ? 'var(--ok)' : 'var(--text-3)'}"></span>
                 <span class="q-name">{fr.alias}</span>
-                <span class="dim mono q-addr">{fr.code_or_fp}</span>
+                <span class="dim mono q-id">{fr.code_or_fp}</span>
               </button>
             {/each}
           </div>
+        </div>
+      {/if}
+    </section>
+
+    <!-- CARTÃO 2: PERMITIR ACESSO A ESTE PC -->
+    <section class="box hero-card">
+      <div class="card-top">
+        <div>
+          <span class="eyebrow">PERMITIR ACESSO A ESTE PC</span>
+          <h2>Receba controle com sua aprovação</h2>
+        </div>
+        <span class="state-badge" class:live={status.host_running} class:connected={status.host_status?.state === 'connected'}>
+          <span
+            class="dot"
+            style="background:{status.host_status?.state === 'connected'
+              ? 'var(--ok)'
+              : status.host_running
+                ? 'var(--accent)'
+                : 'var(--text-3)'}"
+          ></span>
+          {hostStateLabel}
+        </span>
+      </div>
+
+      <p class="dim lead">{hostListenLabel}</p>
+
+      <div class="code-panel">
+        <div class="code-label">Código desta sessão</div>
+        <div class="code-value mono">{status.access_code}</div>
+        <div class="btn-row center">
+          <button class="outline" onclick={copyCode}>
+            {#if copiedCode}<Check size={13} /> Copiado{:else}<Copy size={13} /> Copiar código{/if}
+          </button>
+          <button class="outline" onclick={onRenewCode}>
+            <RefreshCw size={13} /> Novo código
+          </button>
+        </div>
+      </div>
+
+      <div class="id-strip">
+        <div>
+          <div class="dim" style="font-size:11px">Meu ID permanente (para salvar nos seus PCs/Amigos)</div>
+          <strong class="mono perm-id">{status.permanent_id}</strong>
+        </div>
+        <button class="outline" onclick={copyPermId}>
+          {#if copiedPermId}<Check size={12} /> Copiado{:else}<Copy size={12} /> Copiar ID{/if}
+        </button>
+      </div>
+
+      <div class="host-actions">
+        <button
+          class={status.host_running ? 'outline danger big-btn full' : 'primary big-btn full'}
+          onclick={onToggleHost}
+        >
+          {#if status.host_running}
+            <Square size={14} /> Pausar acesso neste PC
+          {:else}
+            <Play size={14} /> Permitir acesso a este PC
+          {/if}
+        </button>
+      </div>
+
+      <div class="utility-row">
+        <button class="outline" disabled={diagBusy} onclick={() => void runDiagnostics()}>
+          <Activity size={13} /> {diagBusy ? 'Diagnosticando...' : 'Diagnosticar conexão'}
+        </button>
+        {#if !status.firewall_ok}
+          <button class="outline" onclick={() => void fixFirewall()}>
+            <Shield size={13} /> Liberar Firewall
+          </button>
         {/if}
+        <button class="outline" onclick={() => void api.openLogsFolder()}>
+          Abrir logs
+        </button>
       </div>
     </section>
   </div>
 
+  {#if diagResult}
+    <section class="box diag-panel">
+      <div class="diag-head">
+        <div>
+          <strong>Diagnóstico de conexão</strong>
+          <div class="dim" style="font-size:12px">{diagResult.summary}</div>
+        </div>
+        <button class="outline" onclick={() => (diagResult = null)}>Fechar</button>
+      </div>
+      <div class="diag-list">
+        {#each diagResult.checks as item (item.id)}
+          <div class="diag-item">
+            <span class="mark" class:ok={item.ok} class:fail={!item.ok}>
+              {item.ok ? '✓' : '✗'}
+            </span>
+            <div class="diag-body">
+              <div class="diag-label">{item.label}</div>
+              <div class="dim diag-detail">{item.detail}</div>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
+
   <div class="donate-strip box">
-    <div class="donate-strip-left">
+    <div class="donate-left">
       <span class="kanji-font gold-badge">謝</span>
       <div>
-        <strong>Kaze Link é 100% gratuito e sem fins lucrativos</strong>
+        <strong>Kaze Link é 100% gratuito e sem limite de tempo</strong>
         <div class="dim" style="font-size:11px">
-          Sem anúncios, sem limite de sessão e sem recursos bloqueados. Fechar a janela mantém o app na bandeja.
+          Sem anúncios, sem bloqueio de recursos. Se quiser apoiar o projeto, doe opcionalmente via Pix.
         </div>
       </div>
     </div>
     <button class="pill gold" onclick={onOpenDonate}>
-      <HeartHandshake size={13} /> Apoiar o projeto
+      <HeartHandshake size={13} /> Apoiar
     </button>
   </div>
 </div>
@@ -356,8 +361,8 @@
   .home-wrap {
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    max-width: 1040px;
+    gap: 16px;
+    max-width: 1080px;
     margin: 0 auto;
   }
   .approval-banner {
@@ -367,151 +372,185 @@
     gap: 12px;
     flex-wrap: wrap;
     border-color: var(--gold);
-    background: color-mix(in srgb, var(--gold) 10%, var(--bg-2));
+    background: color-mix(in srgb, var(--gold) 12%, var(--bg-2));
   }
-  .grid-main {
+  .hero-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-    gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+    gap: 16px;
   }
-  .card-head {
+  .hero-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 18px;
+  }
+  .card-top {
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    margin-bottom: 10px;
+    align-items: flex-start;
+    gap: 10px;
   }
-  .badge-tag {
+  .eyebrow {
+    display: inline-block;
     font-size: 10px;
     font-weight: 700;
-    letter-spacing: 0.06em;
-    color: var(--text-2);
+    letter-spacing: 0.08em;
+    color: var(--text-3);
+    margin-bottom: 4px;
   }
-  .status-dot {
+  .eyebrow.cyan { color: var(--accent); }
+  h2 { margin: 0; font-size: 18px; font-weight: 600; color: var(--text); }
+  .lead { margin: 0; font-size: 12px; line-height: 1.45; }
+  .state-badge {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
     font-size: 11px;
-    color: var(--text-2);
-  }
-  .status-dot.on { color: var(--ok); }
-  .perm-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    padding: 6px 10px;
-    border-radius: var(--radius);
+    font-weight: 600;
     background: var(--bg);
     border: 1px solid var(--line);
+    color: var(--text-2);
+    white-space: nowrap;
   }
-  .perm-id {
-    font-weight: 700;
-    color: var(--gold);
-    font-size: 13px;
-    user-select: text;
+  .state-badge.live { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .state-badge.connected { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
+  .connect-form {
+    display: flex;
+    gap: 8px;
   }
-  .code-display {
-    font-size: 26px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    color: var(--accent);
-    padding: 8px 14px;
+  .code-input {
+    flex: 1;
+    font-size: 15px;
+    padding: 10px 12px;
+  }
+  .big-btn {
+    padding: 10px 18px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .big-btn.full { width: 100%; justify-content: center; }
+  .code-panel {
+    padding: 14px;
     border-radius: var(--radius);
     background: var(--bg);
     border: 1px solid var(--line);
     text-align: center;
-    user-select: text;
-  }
-  .sub-meta { font-size: 11px; margin: 6px 0 10px; }
-  .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
-  .share-panel {
-    margin-top: 10px;
-    padding: 10px;
-    border-radius: var(--radius);
-    background: var(--bg);
-    border: 1px solid var(--line);
-  }
-  .link-val { display: block; font-size: 11px; color: var(--accent); word-break: break-all; margin-top: 4px; user-select: text; }
-  .diag-box {
-    margin-top: 12px;
-    padding: 8px 10px;
-    border-radius: var(--radius);
-    background: var(--bg);
-    border: 1px solid var(--line);
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    font-size: 11px;
+    gap: 8px;
   }
-  .diag-row {
+  .code-label { font-size: 11px; color: var(--text-3); }
+  .code-value {
+    font-size: 30px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--accent);
+    user-select: text;
+  }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .btn-row.center { justify-content: center; }
+  .id-strip {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-  }
-  .host-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: 14px;
-    padding-top: 10px;
-    border-top: 1px solid var(--line);
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .connect-form { display: flex; gap: 8px; margin-bottom: 8px; }
-  .code-input { font-size: 13px; }
-  .connect-btn { flex: none; padding: 7px 16px; }
-  .probe-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
-  .probe-box {
-    padding: 8px 10px;
+    gap: 10px;
+    padding: 10px 12px;
     border-radius: var(--radius);
-    font-size: 11px;
-    margin-bottom: 10px;
+    background: var(--bg);
     border: 1px solid var(--line);
   }
-  .probe-box.ok { border-color: var(--ok); color: var(--ok); background: color-mix(in srgb, var(--ok) 8%, var(--bg)); }
-  .probe-box.err { border-color: var(--danger); color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, var(--bg)); }
-  .quick-section { margin-top: 10px; }
-  .quick-title {
+  .perm-id { color: var(--gold); font-size: 14px; user-select: text; }
+  .host-actions { margin-top: 2px; }
+  .utility-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .quick-block {
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
     display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .quick-head { display: flex; align-items: center; justify-content: space-between; }
+  .quick-title {
+    display: inline-flex;
     align-items: center;
     gap: 6px;
     font-size: 11px;
     font-weight: 600;
     color: var(--text-2);
-    margin-bottom: 6px;
   }
-  .empty { font-size: 11px; padding: 6px 0; }
+  .link-btn {
+    background: transparent;
+    border: none;
+    color: var(--accent);
+    font-size: 11px;
+    padding: 2px 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .empty { font-size: 11px; padding: 4px 0; }
   .quick-list { display: flex; flex-direction: column; gap: 6px; }
   .quick-item {
-    justify-content: flex-start;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
     padding: 8px 10px;
     background: var(--bg);
     border: 1px solid var(--line);
     border-radius: var(--radius);
   }
-  .q-name { font-weight: 500; }
-  .q-addr { margin-left: auto; font-size: 11px; }
+  .quick-item:hover { border-color: var(--accent); }
+  .q-name { flex: 1; font-weight: 500; color: var(--text); }
+  .q-id { font-size: 11px; }
+  .diag-panel { display: flex; flex-direction: column; gap: 10px; }
+  .diag-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .diag-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 8px; }
+  .diag-item {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    background: var(--bg);
+    border: 1px solid var(--line);
+  }
+  .mark {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .mark.ok { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+  .mark.fail { background: color-mix(in srgb, var(--danger) 20%, transparent); color: var(--danger); }
+  .diag-label { font-size: 12px; font-weight: 600; color: var(--text); }
+  .diag-detail { font-size: 11px; margin-top: 2px; line-height: 1.35; }
   .donate-strip {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
-    padding: 12px 16px;
-    border-color: color-mix(in srgb, var(--gold) 38%, var(--line));
-    background: color-mix(in srgb, var(--gold) 4%, var(--bg-2));
   }
-  .donate-strip-left { display: flex; align-items: center; gap: 10px; }
+  .donate-left { display: flex; align-items: center; gap: 10px; }
   .gold-badge {
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
     display: grid;
     place-items: center;
-    border-radius: 6px;
+    border-radius: 8px;
+    color: var(--gold);
     background: color-mix(in srgb, var(--gold) 14%, var(--bg));
     border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line));
-    color: var(--gold);
+    font-size: 15px;
+    font-weight: 700;
   }
 </style>

@@ -8,7 +8,6 @@
   import HomeView from './components/HomeView.svelte';
   import DevicesView from './components/DevicesView.svelte';
   import FriendsView from './components/FriendsView.svelte';
-  import SessionView from './components/SessionView.svelte';
   import SettingsView from './components/SettingsView.svelte';
   import WhatsNewModal from './components/WhatsNewModal.svelte';
   import SeigaihaBg from './components/SeigaihaBg.svelte';
@@ -21,12 +20,13 @@
   let updateStatus = $state<UpdateStatusPayload | null>(null);
   let logs = $state<string[]>([]);
   let toastMsg = $state<string | null>(null);
+  let showCloseModal = $state(false);
 
   function showToast(msg: string): void {
     toastMsg = msg;
     setTimeout(() => {
       if (toastMsg === msg) toastMsg = null;
-    }, 2800);
+    }, 3000);
   }
 
   async function refreshAll(): Promise<void> {
@@ -43,7 +43,7 @@
     void api.updateStatus().then((u) => (updateStatus = u));
     const timer = setInterval(() => {
       void api.status().then((st) => (status = st));
-    }, 2500);
+    }, 2000);
     return () => clearInterval(timer);
   });
 
@@ -57,37 +57,45 @@
     if (!status) return;
     if (status.host_running) {
       await api.stopHost();
-      showToast('Host pausado');
+      showToast('Acesso pausado neste PC');
     } else {
       await api.startHost();
-      showToast('Host ativo e pronto para conexões');
+      showToast('Este PC está ouvindo e pronto para conexões');
     }
     status = await api.status();
   }
 
   async function connectTarget(target: string): Promise<void> {
     await api.connectViewer(target);
-    showToast(`Abrindo viewer para ${target}...`);
+    showToast(`Abrindo tela de conexão para ${target}...`);
   }
 
   async function saveSettings(next: AppSettings): Promise<void> {
     appState = await api.saveSettings(next);
     applyTheme(next.theme, next.density, next.reduce_animations);
   }
+
+  function minimizeToTray(): void {
+    showCloseModal = false;
+    window.close();
+  }
+
+  async function quitCompletely(): Promise<void> {
+    showCloseModal = false;
+    try {
+      await api.quitApp();
+    } catch {}
+    window.close();
+  }
 </script>
 
 <div class="shell">
   <TitleBar
     hostRunning={status?.host_running ?? false}
-    hwEncoder={status?.hw_encoder ?? 'KazeTile'}
-    language={appState?.settings.language ?? 'pt-BR'}
+    hostState={status?.host_status?.state ?? 'paused'}
     updateAvailableVer={updateStatus?.available?.version ?? null}
-    onToggleLang={() => {
-      if (!appState) return;
-      const lang = appState.settings.language === 'en' ? 'pt-BR' : 'en';
-      void saveSettings({ ...appState.settings, language: lang });
-    }}
     onOpenUpdates={() => (screen = 'settings')}
+    onRequestClose={() => (showCloseModal = true)}
   />
 
   <div class="body">
@@ -108,17 +116,15 @@
               onRenewCode={renewCode}
               onToggleHost={toggleHost}
               onConnect={connectTarget}
-              onInvite={() => api.invite()}
               onOpenDonate={() => (screen = 'donate')}
               onNotify={showToast}
             />
           {:else if screen === 'devices'}
             <DevicesView
               devices={appState.devices}
-              onAdd={async (d) => { appState = await api.addDevice(d); showToast('Dispositivo salvo'); }}
+              onAdd={async (d) => { appState = await api.addDevice(d); showToast('Computador salvo'); }}
               onRemove={async (id) => { appState = await api.removeDevice(id); }}
               onConnect={connectTarget}
-              onWol={async (mac) => { const r = await api.wakeOnLan(mac); showToast(r.message); }}
               onNotify={showToast}
             />
           {:else if screen === 'friends'}
@@ -130,12 +136,6 @@
               onConnect={connectTarget}
               onRefreshPresence={async () => { appState = await api.refreshPresence(); }}
               onNotify={showToast}
-            />
-          {:else if screen === 'session'}
-            <SessionView
-              {status}
-              settings={appState.settings}
-              onSaveSettings={saveSettings}
             />
           {:else if screen === 'settings'}
             <SettingsView
@@ -156,7 +156,7 @@
               }}
               onApplyUpdate={async (mode) => {
                 updateStatus = await api.applyUpdate(mode);
-                showToast(mode === 'on_exit' ? 'Atualização agendada para o fechamento' : 'Atualização aplicada!');
+                showToast(mode === 'on_exit' ? 'Atualização agendada para ao sair' : 'Aplicando atualização...');
               }}
             />
           {:else if screen === 'donate'}
@@ -181,6 +181,22 @@
   </div>
 
   <StatusBar {status} />
+
+  {#if showCloseModal}
+    <div class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="box modal-card">
+        <h3>Fechar Kaze Link</h3>
+        <p class="dim" style="font-size:12px;margin:6px 0 14px">
+          Deseja apenas minimizar a janela para a bandeja (mantendo o acesso ativo) ou sair completamente encerrando todos os processos?
+        </p>
+        <div class="modal-actions">
+          <button class="outline" onclick={() => (showCloseModal = false)}>Cancelar</button>
+          <button class="primary" onclick={minimizeToTray}>Minimizar para a bandeja</button>
+          <button class="outline danger" onclick={() => void quitCompletely()}>Sair completamente</button>
+        </div>
+      </div>
+    </div>
+  {/if}
 
   {#if updateStatus?.whats_new && !updateStatus.whats_new.dismissed}
     <WhatsNewModal
@@ -220,6 +236,20 @@
     display: grid;
     place-items: center;
   }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 12, 0.72);
+    display: grid;
+    place-items: center;
+    z-index: 100;
+  }
+  .modal-card {
+    width: min(440px, 92vw);
+    padding: 18px;
+  }
+  .modal-card h3 { margin: 0; font-size: 16px; }
+  .modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
   .toast {
     position: fixed;
     left: 50%;
