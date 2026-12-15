@@ -40,6 +40,13 @@ export interface FriendEntry {
   online: boolean;
 }
 
+export interface TrustedDevice {
+  id: string;
+  device_name: string;
+  fingerprint: string;
+  added_at_unix: number;
+}
+
 export interface AppSettings {
   theme: string;
   density: string;
@@ -47,11 +54,14 @@ export interface AppSettings {
   language: string;
   update_channel?: string;
   minimize_to_tray?: boolean;
+  accept_connections?: boolean;
+  start_with_windows?: boolean;
   quality_preset: string;
   fps_target: unknown;
   priority_mode: string;
   owner_hold_ms: number;
   unattended_enabled: boolean;
+  unattended_password_hash?: string | null;
   edge_flow_enabled: boolean;
   edge_flow_side: string;
   privacy_curtain_enabled: boolean;
@@ -128,6 +138,7 @@ export interface FriendInboxPayload {
 export interface LanPeerDto {
   device_name: string;
   fingerprint: string;
+  permanent_id?: string;
   addr: string;
 }
 
@@ -182,6 +193,7 @@ export interface StatusPayload {
 export interface AppStatePayload {
   devices: MyDevice[];
   friends: FriendEntry[];
+  trusted_devices?: TrustedDevice[];
   settings: AppSettings;
 }
 
@@ -220,13 +232,39 @@ export const api = {
     req<AppStatePayload>(`/api/friends/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   wakeOnLan: (mac: string) =>
     req<{ ok: boolean; message: string }>('/api/wol', { method: 'POST', body: JSON.stringify({ mac }) }),
+  wakeAndConnect: (mac: string, target: string) =>
+    req<{ ok: boolean; message: string }>('/api/devices/wake-connect', {
+      method: 'POST',
+      body: JSON.stringify({ mac, target }),
+    }),
+  revokeTrustedDevice: (fingerprint: string) =>
+    req<AppStatePayload>('/api/trusted/revoke', { method: 'POST', body: JSON.stringify({ fingerprint }) }),
+  setUnattendedPassword: (enabled: boolean, password: string) =>
+    req<{ ok: boolean; unattended_enabled: boolean; has_password: boolean }>('/api/unattended/password', {
+      method: 'POST',
+      body: JSON.stringify({ enabled, password }),
+    }),
+  setWindowsStartup: (enabled: boolean) =>
+    req<{ ok: boolean; start_with_windows: boolean }>('/api/settings/startup', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
   invite: () => req<ShareInvitePayload>('/api/invite'),
   startHost: () => req<{ running: boolean }>('/api/host/start', { method: 'POST' }),
   stopHost: () => req<{ running: boolean }>('/api/host/stop', { method: 'POST' }),
-  decideHostApproval: (request_id: string, approved: boolean, view_only = false) =>
+  decideHostApproval: (
+    request_id: string,
+    approved: boolean,
+    view_only = false,
+    mode: 'control' | 'view_only' | 'timed_10m' | 'always_trust' | 'reject' = approved
+      ? view_only
+        ? 'view_only'
+        : 'control'
+      : 'reject'
+  ) =>
     req<{ ok: boolean }>('/api/host/decision', {
       method: 'POST',
-      body: JSON.stringify({ request_id, approved, view_only }),
+      body: JSON.stringify({ request_id, approved, view_only, mode }),
     }),
   allowFirewall: () => req<{ ok: boolean; message: string }>('/api/firewall/allow', { method: 'POST' }),
   openLogsFolder: () => req<{ ok: boolean }>('/api/logs/open', { method: 'POST' }),

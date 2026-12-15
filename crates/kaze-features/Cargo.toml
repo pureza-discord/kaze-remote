@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+argon2.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 kaze-proto = { path = "../kaze-proto" }

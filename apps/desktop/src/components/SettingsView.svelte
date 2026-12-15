@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Check, Copy, RefreshCw, Shield } from '../lib/icons';
   import { BUILTIN_THEMES } from '../lib/themes';
-  import { api, type AppSettings, type DonateInfo, type UpdateStatusPayload } from '../lib/api';
+  import { api, type AppSettings, type AppStatePayload, type DonateInfo, type TrustedDevice, type UpdateStatusPayload } from '../lib/api';
 
   let {
     mode,
@@ -9,27 +9,70 @@
     donate,
     logs,
     updateStatus,
+    appVersion = '',
+    trustedDevices = [],
     onSaveSettings,
     onCheckUpdate,
     onChangeChannel,
     onDownloadUpdate,
     onApplyUpdate,
+    onStateChanged,
   }: {
     mode: 'settings' | 'donate';
     settings: AppSettings;
     donate: DonateInfo | null;
     logs: string[];
     updateStatus: UpdateStatusPayload | null;
+    appVersion?: string;
+    trustedDevices?: TrustedDevice[];
     onSaveSettings: (next: AppSettings) => Promise<void>;
     onCheckUpdate: () => Promise<void>;
     onChangeChannel: (ch: 'stable' | 'beta') => Promise<void>;
     onDownloadUpdate: () => Promise<void>;
     onApplyUpdate: (mode: 'now' | 'on_exit') => Promise<void>;
+    onStateChanged?: (next: AppStatePayload) => void;
   } = $props();
 
   let pixCopied = $state(false);
   let updBusy = $state(false);
   let updProgress = $state<{ phase: string; percent: number; message: string } | null>(null);
+  let unattendedPwd = $state('');
+  let unattendedMsg = $state('');
+  let startupMsg = $state('');
+
+  const installedVersion = $derived(
+    (updateStatus?.current_version && updateStatus.current_version.trim()) || appVersion || '1.0.5'
+  );
+
+  async function saveUnattended(enabled: boolean): Promise<void> {
+    try {
+      const r = await api.setUnattendedPassword(enabled, unattendedPwd);
+      unattendedPwd = '';
+      unattendedMsg = r.unattended_enabled
+        ? 'Senha forte salva com Argon2id! Acesso desassistido ativo.'
+        : 'Acesso desassistido desativado.';
+      const st = await api.state();
+      onStateChanged?.(st);
+    } catch (e) {
+      unattendedMsg = String(e);
+    }
+  }
+
+  async function toggleStartup(enabled: boolean): Promise<void> {
+    try {
+      await api.setWindowsStartup(enabled);
+      startupMsg = enabled ? 'Kaze Link iniciará automaticamente na bandeja com o Windows.' : 'Inicialização com o Windows desativada.';
+      const st = await api.state();
+      onStateChanged?.(st);
+    } catch (e) {
+      startupMsg = String(e);
+    }
+  }
+
+  async function revokeTrusted(fp: string): Promise<void> {
+    const next = await api.revokeTrustedDevice(fp);
+    onStateChanged?.(next);
+  }
 
   async function runUpd(fn: () => Promise<void>, pollProgress = false): Promise<void> {
     updBusy = true;
@@ -161,12 +204,74 @@
     </section>
 
     <section class="box">
+      <h3>Acesso, Inicialização &amp; Dispositivos Confiáveis</h3>
+      <div class="row-opts" style="margin-bottom:10px">
+        <label class="row">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.start_with_windows)}
+            onchange={(e) => void toggleStartup((e.target as HTMLInputElement).checked)}
+          />
+          Iniciar Kaze Link com o Windows (em segundo plano na bandeja)
+        </label>
+      </div>
+      {#if startupMsg}
+        <div class="dim" style="font-size:12px;margin-bottom:10px">{startupMsg}</div>
+      {/if}
+
+      <div style="border-top:1px solid var(--line);padding-top:10px;margin-top:6px">
+        <strong style="font-size:13px">Acesso desassistido (senha fixa protegida com Argon2id)</strong>
+        <div class="dim" style="font-size:12px;margin:2px 0 8px">
+          Permite conectar ao seu próprio PC/notebook sem aprovação manual usando uma senha forte.
+        </div>
+        <div class="row-opts">
+          <input
+            type="password"
+            bind:value={unattendedPwd}
+            placeholder="Nova senha forte (mín. 6 caracteres)"
+            style="min-width:240px"
+          />
+          <button class="primary" onclick={() => void saveUnattended(true)}>Salvar senha (Argon2id)</button>
+          {#if settings.unattended_enabled}
+            <button class="outline danger" onclick={() => void saveUnattended(false)}>Desativar</button>
+          {/if}
+        </div>
+        {#if unattendedMsg}
+          <div class="dim" style="font-size:12px;margin-top:6px">{unattendedMsg}</div>
+        {/if}
+      </div>
+
+      <div style="border-top:1px solid var(--line);padding-top:10px;margin-top:12px">
+        <strong style="font-size:13px">Dispositivos confiáveis ("Sempre para este PC")</strong>
+        {#if trustedDevices.length === 0}
+          <div class="dim" style="font-size:12px;margin-top:4px">
+            Nenhum dispositivo autorizado permanentemente. Ao aprovar uma conexão, você pode escolher "Sempre para este PC".
+          </div>
+        {:else}
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
+            {#each trustedDevices as td (td.fingerprint)}
+              <div class="upd-row">
+                <div>
+                  <strong>{td.device_name}</strong>
+                  <span class="dim mono" style="font-size:11px;margin-left:8px">{td.id}</span>
+                </div>
+                <button class="outline danger" onclick={() => void revokeTrusted(td.fingerprint)}>
+                  Revogar acesso
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    </section>
+
+    <section class="box">
       <h3>Atualizações Automáticas (GitHub · pureza-discord/kaze-remote)</h3>
       {#if updateStatus}
         <div class="upd-row">
           <div>
             <div style="font-size:12px">
-              Versão instalada: <strong class="mono">v{updateStatus.current_version}</strong>
+              Versão instalada: <strong class="mono">v{installedVersion}</strong>
               · Verificação automática ao abrir e a cada 6h (ETag)
             </div>
             <div class="dim" style="font-size:11px">

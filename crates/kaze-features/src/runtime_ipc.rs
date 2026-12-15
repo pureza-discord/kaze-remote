@@ -40,13 +40,27 @@ pub fn append_log(component: &str, level: &str, msg: &str) {
     }
 }
 
-/// Deriva um ID permanente legível e imutável no formato `KAZ-XXX-XXX` a partir do fingerprint Ed25519.
-/// Separado do código efêmero de sessão.
+/// Deriva um ID fixo de 9 dígitos legível no formato estilo AnyDesk (`482 917 305`)
+/// a partir do fingerprint Ed25519 do dispositivo.
 pub fn permanent_device_id(fingerprint: &str) -> String {
     let digest = Sha256::digest(fingerprint.as_bytes());
     let n1 = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 900 + 100;
     let n2 = u32::from_be_bytes([digest[4], digest[5], digest[6], digest[7]]) % 900 + 100;
-    format!("KAZ-{n1:03}-{n2:03}")
+    let n3 = u32::from_be_bytes([digest[8], digest[9], digest[10], digest[11]]) % 900 + 100;
+    format!("{n1:03} {n2:03} {n3:03}")
+}
+
+/// Normaliza IDs digitados pelo usuário (`"482 917 305"` ou `"482-917-305"` -> `"482917305"`).
+pub fn normalize_device_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_uppercase();
+    if trimmed.contains(':') || trimmed.contains('.') {
+        return trimmed;
+    }
+    let digits_only: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits_only.len() == 9 && trimmed.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-') {
+        return digits_only;
+    }
+    trimmed.replace(' ', "")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -136,6 +150,9 @@ pub struct HostApprovalDecision {
     pub request_id: String,
     pub approved: bool,
     pub view_only: bool,
+    /// Modo AnyDesk: `"view_only"` | `"control"` | `"timed_10m"` | `"always_trust"` | `"reject"`
+    #[serde(default)]
+    pub mode: String,
 }
 
 pub fn write_host_status(data_dir: &Path, snap: &HostStatusSnapshot) {
@@ -242,7 +259,10 @@ mod tests {
         let id3 = permanent_device_id("fp-xyz-999");
         assert_eq!(id1, id2);
         assert_ne!(id1, id3);
-        assert!(id1.starts_with("KAZ-"));
+        // Formato estilo AnyDesk: "482 917 305" (11 chars, 9 dígitos + 2 espaços)
         assert_eq!(id1.len(), 11);
+        assert_eq!(normalize_device_id(&id1).len(), 9);
+        assert!(normalize_device_id(&id1).chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(normalize_device_id("482-917-305"), "482917305");
     }
 }

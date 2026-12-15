@@ -67,7 +67,7 @@
   <div class="head-row">
     <div>
       <h2>Meus Computadores</h2>
-      <p class="dim sub">Salve seu notebook ou desktop usando apenas o ID permanente (ex.: KAZ-482-917), ou conecte aos PCs detectados na rede local.</p>
+      <p class="dim sub">Salve seu notebook ou desktop usando apenas o ID fixo de 9 dígitos (ex.: 482 917 305), ou conecte aos PCs detectados na rede local.</p>
     </div>
     <button class="outline" disabled={scanning} onclick={() => void scanLan()}>
       <RefreshCw size={13} /> {scanning ? 'Procurando...' : 'Atualizar rede local'}
@@ -96,8 +96,8 @@
       <label>Nome do computador
         <input bind:value={name} placeholder="Ex.: Meu Notebook" required />
       </label>
-      <label>ID Permanente do outro PC
-        <input class="mono" bind:value={deviceId} placeholder="KAZ-482-917" required />
+      <label>ID Fixo (9 dígitos) do outro PC
+        <input class="mono" bind:value={deviceId} placeholder="482 917 305" required />
       </label>
     </div>
     <div class="form-foot">
@@ -118,6 +118,15 @@
           </div>
         </div>
         <div class="actions">
+          {#if dev.mac_addr && !dev.online}
+            <button
+              class="outline"
+              onclick={() => void api.wakeAndConnect(dev.mac_addr!, dev.fingerprint !== 'LAN-TRUSTED' ? dev.fingerprint : dev.host_addr).then((r) => onNotify(r.message)).catch((e) => onNotify(String(e)))}
+              title="Acordar PC via Wake-on-LAN e conectar automaticamente"
+            >
+              Acordar e conectar
+            </button>
+          {/if}
           <button class="primary" onclick={() => void onConnect(dev.fingerprint !== 'LAN-TRUSTED' ? dev.fingerprint : dev.host_addr)}>
             <Play size={13} /> Conectar
           </button>

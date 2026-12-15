@@ -2,10 +2,23 @@
 //! e compartilhamento de convites (WhatsApp / Discord / link copiável).
 
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use argon2::password_hash::SaltString;
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use kaze_proto::{FpsTarget, PriorityMode, QualityPreset};
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedDevice {
+    pub id: String,
+    pub device_name: String,
+    pub fingerprint: String,
+    pub added_at_unix: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MyDevice {
@@ -35,6 +48,10 @@ fn default_minimize_to_tray() -> bool {
     true
 }
 
+fn default_accept_connections() -> bool {
+    true
+}
+
 fn default_signaling_url() -> String {
     "https://kaze-signaling.filipaocav.workers.dev".into()
 }
@@ -49,6 +66,10 @@ pub struct AppSettings {
     pub update_channel: String,
     #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_accept_connections")]
+    pub accept_connections: bool,
+    #[serde(default)]
+    pub start_with_windows: bool,
     pub quality_preset: QualityPreset,
     pub fps_target: FpsTarget,
     pub priority_mode: PriorityMode,
@@ -72,6 +93,8 @@ impl Default for AppSettings {
             language: "pt-BR".into(),
             update_channel: "stable".into(),
             minimize_to_tray: true,
+            accept_connections: true,
+            start_with_windows: false,
             quality_preset: QualityPreset::Auto,
             fps_target: FpsTarget::Fps60,
             priority_mode: PriorityMode::Fluidity,
@@ -90,7 +113,57 @@ impl Default for AppSettings {
 pub struct AppState {
     pub devices: Vec<MyDevice>,
     pub friends: Vec<FriendEntry>,
+    #[serde(default)]
+    pub trusted_devices: Vec<TrustedDevice>,
     pub settings: AppSettings,
+}
+
+/// Gera hash Argon2id seguro para senha de acesso não supervisionado (nunca guarda senha em texto puro).
+pub fn hash_unattended_password(plain: &str) -> Result<String, String> {
+    if plain.trim().len() < 6 {
+        return Err("A senha fixa deve ter pelo menos 6 caracteres.".into());
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::default());
+    argon2
+        .hash_password(plain.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("falha Argon2id: {e}"))
+}
+
+/// Verifica senha de acesso não supervisionado contra hash Argon2id salvo.
+pub fn verify_unattended_password(plain: &str, stored_hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(stored_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(plain.as_bytes(), &parsed)
+        .is_ok()
+}
+
+/// Ativa/desativa inicialização automática do Kaze Link com o Windows (HKCU Run, sem exigir admin).
+pub fn set_windows_startup(enabled: bool) -> Result<(), String> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let status = if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("current_exe: {e}"))?;
+        let val = format!("\"{}\" --minimized", exe.display());
+        Command::new("reg.exe")
+            .args(["add", key, "/v", "KazeLink", "/t", "REG_SZ", "/d", &val, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+    } else {
+        Command::new("reg.exe")
+            .args(["delete", key, "/v", "KazeLink", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+    };
+    match status {
+        Ok(s) if s.success() || !enabled => Ok(()),
+        Ok(s) => Err(format!("reg.exe retornou código {:?}", s.code())),
+        Err(e) => Err(format!("falha ao chamar reg.exe: {e}")),
+    }
 }
 
 pub fn app_data_dir() -> PathBuf {

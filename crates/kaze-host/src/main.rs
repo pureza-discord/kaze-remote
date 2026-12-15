@@ -6,6 +6,8 @@
 //! - Captura DXGI multi-monitor + H.264 Hardware / KazeTileLz4 + prioridade absoluta do mouse do dono
 //! - Sem janela de console em release; logs em %APPDATA%\KazeLink\logs\kaze-host.log
 
+mod host_ui;
+
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -26,14 +28,14 @@ use kaze_features::runtime_ipc::{
     append_log, check_firewall_rule_for_host, permanent_device_id, take_host_decision,
     write_host_status, ConnectedPeerInfo, HostStatusSnapshot, PendingPeerInfo,
 };
-use kaze_features::social::app_data_dir;
+use kaze_features::social::{app_data_dir, load_state, save_state, TrustedDevice};
 use kaze_input::{
     emergency_unhook_and_release_keys, install_input_safety_panic_hook, OwnerPriorityGuard,
     PriorityHookHandle, WindowsInputInjector,
 };
 use kaze_net::{
     create_quic_server_with_socket, create_tcp_tls_acceptor, punch_udp_hole,
-    run_lan_beacon_responder, ReceivedVideoFrame, SessionLink, TlsAcceptor, TransportPath,
+    run_lan_beacon_responder_with_id, ReceivedVideoFrame, SessionLink, TlsAcceptor, TransportPath,
     DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DEFAULT_TCP_TLS_PORT,
 };
 use kaze_proto::{
@@ -46,14 +48,12 @@ use kaze_signaling::{
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, PostMessageW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST,
-    MB_YESNO, WM_CLOSE,
+
+use host_ui::{
+    close_native_approval_popup, spawn_native_approval_popup, ApprovalChoice, HostBannerHandle,
 };
 
 struct Args {
@@ -367,12 +367,19 @@ async fn main() -> anyhow::Result<()> {
         write_host_status(&args.data_dir, &snap);
     }
 
-    // 3) Beacon de descoberta LAN (UDP 45890)
+    // 3) Beacon de descoberta LAN (UDP 45890) com ID fixo de 9 dígitos
     let fp_beacon = fp.clone();
     let name_beacon = host_name.clone();
+    let pid_beacon = perm_id.clone();
     tokio::spawn(async move {
-        let _ = run_lan_beacon_responder(name_beacon, fp_beacon, quic_port, DEFAULT_DISCOVERY_PORT)
-            .await;
+        let _ = run_lan_beacon_responder_with_id(
+            name_beacon,
+            fp_beacon,
+            pid_beacon,
+            quic_port,
+            DEFAULT_DISCOVERY_PORT,
+        )
+        .await;
     });
 
     // 4) Aceitação TCP/TLS IPv4
@@ -774,48 +781,6 @@ async fn run_session_guarded(
     write_host_status(&data_dir, &st);
 }
 
-/// Abre um diálogo nativo Win32 sempre-no-topo para aprovar conexão mesmo com o app na bandeja.
-fn spawn_native_approval_popup(
-    client_name: String,
-    peer_addr: String,
-    path_label: String,
-    tx: tokio::sync::oneshot::Sender<bool>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("kaze-approve-popup".into())
-        .spawn(move || {
-            let title = "Kaze Link — Pedido de Acesso";
-            let body = format!(
-                "{client_name} quer controlar este computador.\n\nOrigem: {peer_addr}\nCaminho: {path_label}\n\nDeseja PERMITIR o acesso agora?"
-            );
-            let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-            let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
-            let res = unsafe {
-                MessageBoxW(
-                    None,
-                    PCWSTR(body_w.as_ptr()),
-                    PCWSTR(title_w.as_ptr()),
-                    MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
-                )
-            };
-            let _ = tx.send(res == IDYES);
-        });
-}
-
-fn close_native_approval_popup() {
-    let title_w: Vec<u16> = "Kaze Link — Pedido de Acesso"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) {
-            if !hwnd.0.is_null() {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-        }
-    }
-}
-
 async fn handle_session(
     mut link: SessionLink,
     first_hello: Option<ControlMessage>,
@@ -848,8 +813,19 @@ async fn handle_session(
 
     let guard = Arc::new(OwnerPriorityGuard::new(cfg.owner_hold_ms));
 
-    // Aprovação explícita do dono (corrida entre janela Win32 sempre-no-topo e botões na UI web)
-    if !cfg.auto_approve {
+    // Verifica se este PC já está na lista de Dispositivos Confiáveis ("Sempre para este PC")
+    let state_path = data_dir.join("state.json");
+    let already_trusted = !client_fp.is_empty()
+        && load_state(&state_path)
+            .trusted_devices
+            .iter()
+            .any(|t| t.fingerprint == client_fp);
+
+    let mut session_deadline: Option<Instant> = None;
+    let mut is_view_only = false;
+
+    // Aprovação explícita estilo AnyDesk (corrida entre pop-up Win32 5-botões e botões na UI web)
+    if !cfg.auto_approve && !already_trusted {
         let req_id = format!("req-{}-{}", now_unix(), std::process::id());
         {
             let mut st = status_arc.lock().await;
@@ -872,7 +848,7 @@ async fn handle_session(
             &format!("Aguardando aprovação do dono para {client_name} ({peer_addr} via {path_label})"),
         );
 
-        let (popup_tx, mut popup_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (popup_tx, mut popup_rx) = tokio::sync::oneshot::channel::<ApprovalChoice>();
         spawn_native_approval_popup(
             client_name.clone(),
             peer_addr.clone(),
@@ -881,16 +857,14 @@ async fn handle_session(
         );
 
         let deadline = Instant::now() + Duration::from_secs(45);
-        let mut approved = false;
-        let mut view_only = false;
+        let mut choice = ApprovalChoice::Reject;
         while Instant::now() < deadline {
-            if let Ok(ok) = popup_rx.try_recv() {
-                approved = ok;
+            if let Ok(c) = popup_rx.try_recv() {
+                choice = c;
                 break;
             }
             if let Some(dec) = take_host_decision(&data_dir, &req_id) {
-                approved = dec.approved;
-                view_only = dec.view_only;
+                choice = ApprovalChoice::from_mode_str(&dec.mode, dec.approved, dec.view_only);
                 close_native_approval_popup();
                 break;
             }
@@ -898,20 +872,47 @@ async fn handle_session(
         }
         close_native_approval_popup();
 
-        if !approved {
-            append_log(
-                "kaze-host",
-                "WARN",
-                &format!("Conexão recusada ou expirada para {client_name}"),
-            );
-            let _ = link.sender.send_control(ControlMessage::Disconnect {
-                reason: "Conexão recusada pelo dono do computador ou tempo esgotado.".into(),
-            });
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            link.close();
-            return Ok(());
+        match choice {
+            ApprovalChoice::Reject => {
+                append_log(
+                    "kaze-host",
+                    "WARN",
+                    &format!("Conexão recusada ou expirada para {client_name}"),
+                );
+                let _ = link.sender.send_control(ControlMessage::Disconnect {
+                    reason: "Conexão recusada pelo dono do computador ou tempo esgotado.".into(),
+                });
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                link.close();
+                return Ok(());
+            }
+            ApprovalChoice::ViewOnly => {
+                is_view_only = true;
+            }
+            ApprovalChoice::Control => {}
+            ApprovalChoice::Timed10Min => {
+                session_deadline = Some(Instant::now() + Duration::from_secs(600));
+                append_log("kaze-host", "INFO", &format!("Acesso temporário de 10 min aprovado para {client_name}"));
+            }
+            ApprovalChoice::AlwaysTrust => {
+                if !client_fp.is_empty() {
+                    let mut st_file = load_state(&state_path);
+                    if !st_file.trusted_devices.iter().any(|t| t.fingerprint == client_fp) {
+                        st_file.trusted_devices.push(TrustedDevice {
+                            id: permanent_device_id(&client_fp),
+                            device_name: client_name.clone(),
+                            fingerprint: client_fp.clone(),
+                            added_at_unix: now_unix(),
+                        });
+                        let _ = save_state(&state_path, &st_file);
+                    }
+                    append_log("kaze-host", "INFO", &format!("PC confiável salvo ('Sempre para este PC'): {client_name}"));
+                }
+            }
         }
-        guard.set_view_only(view_only);
+        guard.set_view_only(is_view_only);
+    } else if already_trusted {
+        append_log("kaze-host", "INFO", &format!("Auto-aprovado (dispositivo confiável): {client_name}"));
     }
 
     // Envia Hello do host + lista de monitores
@@ -945,6 +946,16 @@ async fn handle_session(
     );
 
     let running = Arc::new(AtomicBool::new(true));
+    let banner_end_flag = Arc::new(AtomicBool::new(false));
+    let _banner = if !cfg.dry_run_input {
+        Some(HostBannerHandle::start(
+            client_name.clone(),
+            is_view_only,
+            banner_end_flag.clone(),
+        ))
+    } else {
+        None
+    };
     let _hook = if !cfg.no_hook {
         PriorityHookHandle::start(guard.clone()).ok()
     } else {
@@ -1231,12 +1242,24 @@ async fn handle_session(
     let mut dropped_streak = 0u32;
     let mut tx_awaiting_idr = false;
     while running.load(Ordering::Relaxed) && !link.sender.is_closed() {
-        if guard.is_emergency_triggered() {
-            let _ = link.sender.send_control(ControlMessage::Disconnect {
-                reason: "Sessão cortada pelo atalho de emergência do host.".into(),
-            });
+        if guard.is_emergency_triggered() || banner_end_flag.load(Ordering::Relaxed) {
+            let reason = if banner_end_flag.load(Ordering::Relaxed) {
+                "Sessão encerrada pelo botão 'Encerrar' na faixa do host.".into()
+            } else {
+                "Sessão cortada pelo atalho de emergência do host.".into()
+            };
+            let _ = link.sender.send_control(ControlMessage::Disconnect { reason });
             link.sender.close();
             break;
+        }
+        if let Some(dl) = session_deadline {
+            if Instant::now() >= dl {
+                let _ = link.sender.send_control(ControlMessage::Disconnect {
+                    reason: "Tempo limite da sessão temporária (10 min) concluído.".into(),
+                });
+                link.sender.close();
+                break;
+            }
         }
         tokio::select! {
             _ = abr_interval.tick() => {

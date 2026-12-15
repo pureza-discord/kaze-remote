@@ -534,6 +534,8 @@ pub struct LanBeacon {
     pub magic: String,
     pub device_name: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub permanent_id: String,
     pub quic_port: u16,
 }
 
@@ -542,6 +544,7 @@ pub struct DiscoveredPeer {
     pub addr: SocketAddr,
     pub device_name: String,
     pub fingerprint: String,
+    pub permanent_id: String,
     pub quic_port: u16,
 }
 
@@ -552,12 +555,24 @@ pub async fn run_lan_beacon_responder(
     quic_port: u16,
     discovery_port: u16,
 ) -> Result<(), NetError> {
+    run_lan_beacon_responder_with_id(device_name, fingerprint, String::new(), quic_port, discovery_port).await
+}
+
+/// Anuncia presença na LAN incluindo o ID fixo de 9 dígitos para conexão em 1 clique.
+pub async fn run_lan_beacon_responder_with_id(
+    device_name: String,
+    fingerprint: String,
+    permanent_id: String,
+    quic_port: u16,
+    discovery_port: u16,
+) -> Result<(), NetError> {
     let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), discovery_port)).await?;
     sock.set_broadcast(true)?;
     let reply = serde_json::to_vec(&LanBeacon {
         magic: "KAZE_LINK_PONG".into(),
         device_name,
         fingerprint,
+        permanent_id,
         quic_port,
     })?;
 
@@ -571,41 +586,76 @@ pub async fn run_lan_beacon_responder(
     }
 }
 
-/// Procura hosts Kaze Link ativos na rede local via UDP broadcast.
-pub fn scan_lan_peers(discovery_port: u16, timeout: Duration) -> Vec<DiscoveredPeer> {
-    let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") else {
-        return Vec::new();
-    };
-    let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(timeout));
-    let _ = sock.send_to(b"KAZE_LINK_PING", SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), discovery_port));
-    // Também sonda localhost para facilitar testes na mesma máquina.
-    let _ = sock.send_to(b"KAZE_LINK_PING", SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), discovery_port));
+/// Procura hosts Kaze Link ativos na rede local via broadcast direcionado em TODAS as sub-redes físicas.
+/// Corrige o problema clássico do Windows onde `255.255.255.255` sai apenas pelo adaptador VirtualBox/WSL.
+pub fn scan_lan_peers_with_subnets(
+    discovery_port: u16,
+    local_ipv4s: &[Ipv4Addr],
+    timeout: Duration,
+) -> Vec<DiscoveredPeer> {
+    let mut sockets: Vec<StdUdpSocket> = Vec::new();
 
-    let mut peers = Vec::new();
+    // 1) Um socket por interface física para broadcast direcionado (ex.: 192.168.0.255 e 192.168.1.255)
+    for &ip in local_ipv4s {
+        if let Ok(s) = StdUdpSocket::bind(SocketAddr::new(IpAddr::V4(ip), 0)) {
+            let _ = s.set_broadcast(true);
+            let _ = s.set_nonblocking(true);
+            let oct = ip.octets();
+            let directed = Ipv4Addr::new(oct[0], oct[1], oct[2], 255);
+            let _ = s.send_to(b"KAZE_LINK_PING", SocketAddr::new(IpAddr::V4(directed), discovery_port));
+            let _ = s.send_to(b"KAZE_LINK_PING", SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), discovery_port));
+            sockets.push(s);
+        }
+    }
+
+    // 2) Socket genérico 0.0.0.0:0 (cobre broadcast global + localhost)
+    if let Ok(s) = StdUdpSocket::bind("0.0.0.0:0") {
+        let _ = s.set_broadcast(true);
+        let _ = s.set_nonblocking(true);
+        let _ = s.send_to(b"KAZE_LINK_PING", SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), discovery_port));
+        let _ = s.send_to(b"KAZE_LINK_PING", SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), discovery_port));
+        sockets.push(s);
+    }
+
+    let mut peers: Vec<DiscoveredPeer> = Vec::new();
     let mut buf = [0u8; 1024];
     let start = std::time::Instant::now();
     while start.elapsed() < timeout {
-        match sock.recv_from(&mut buf) {
-            Ok((n, src)) => {
+        let mut got_any = false;
+        for s in &sockets {
+            while let Ok((n, src)) = s.recv_from(&mut buf) {
+                got_any = true;
                 if let Ok(b) = serde_json::from_slice::<LanBeacon>(&buf[..n]) {
                     if b.magic == "KAZE_LINK_PONG" {
                         let quic_addr = SocketAddr::new(src.ip(), b.quic_port);
-                        if !peers.iter().any(|p: &DiscoveredPeer| p.fingerprint == b.fingerprint && p.addr == quic_addr) {
+                        if let Some(existing) = peers.iter_mut().find(|p| p.fingerprint == b.fingerprint) {
+                            // Prefere IP real da LAN em vez de 127.0.0.1
+                            if existing.addr.ip().is_loopback() && !quic_addr.ip().is_loopback() {
+                                existing.addr = quic_addr;
+                            }
+                        } else {
                             peers.push(DiscoveredPeer {
                                 addr: quic_addr,
                                 device_name: b.device_name,
                                 fingerprint: b.fingerprint,
+                                permanent_id: b.permanent_id,
                                 quic_port: b.quic_port,
                             });
                         }
                     }
                 }
             }
-            Err(_) => break,
+        }
+        if !got_any {
+            std::thread::sleep(Duration::from_millis(12));
         }
     }
     peers
+}
+
+/// Procura hosts Kaze Link ativos na rede local via UDP broadcast.
+pub fn scan_lan_peers(discovery_port: u16, timeout: Duration) -> Vec<DiscoveredPeer> {
+    scan_lan_peers_with_subnets(discovery_port, &[], timeout)
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@
   let diagResult = $state<DiagnosePayload | null>(null);
 
   const hostStateLabel = $derived.by(() => {
-    if (!status.host_running) return 'Pausado';
+    if (!status.host_running) return 'Aceitar conexões: Desligado';
     switch (status.host_status?.state) {
       case 'incoming':
         return 'Recebendo conexão...';
@@ -58,15 +58,13 @@
       case 'error':
         return 'Erro ao ouvir';
       default:
-        return 'Ouvindo';
+        return 'Pronto para receber';
     }
   });
 
   const hostListenLabel = $derived.by(() => {
-    if (!status.host_running) return 'Ative para receber conexões de qualquer rede';
-    const lan = status.host_status?.lan_addrs?.[0] ?? `0.0.0.0:${status.host_port}`;
-    const tcp = status.host_status?.tcp_port ?? 45892;
-    return `Ouvindo em ${lan} · TCP ${tcp} · Relay 443 pronto`;
+    if (!status.host_running) return 'Ligue "Aceitar conexões" para permitir acessos a este PC.';
+    return 'Pronto em segundo plano — qualquer conexão nova pede sua aprovação.';
   });
 
   async function refreshLan(): Promise<void> {
@@ -131,11 +129,22 @@
     }
   }
 
-  async function decide(approved: boolean, viewOnly = false): Promise<void> {
+  async function decide(
+    mode: 'control' | 'view_only' | 'timed_10m' | 'always_trust' | 'reject'
+  ): Promise<void> {
     const reqId = status.host_status?.pending_peer?.request_id;
     if (!reqId) return;
-    await api.decideHostApproval(reqId, approved, viewOnly);
-    onNotify(approved ? (viewOnly ? 'Acesso liberado (só visualizar)' : 'Acesso liberado!') : 'Conexão recusada');
+    const approved = mode !== 'reject';
+    const viewOnly = mode === 'view_only';
+    await api.decideHostApproval(reqId, approved, viewOnly, mode);
+    const msgs: Record<typeof mode, string> = {
+      control: 'Acesso liberado (Controlar)',
+      view_only: 'Acesso liberado (Só ver)',
+      timed_10m: 'Acesso liberado por 10 minutos',
+      always_trust: 'Acesso liberado e salvo em Dispositivos Confiáveis',
+      reject: 'Conexão recusada',
+    };
+    onNotify(msgs[mode]);
   }
 
   async function fixFirewall(): Promise<void> {
@@ -163,9 +172,11 @@
         </div>
       </div>
       <div class="btn-row">
-        <button class="primary" onclick={() => void decide(true, false)}>Aceitar</button>
-        <button class="outline" onclick={() => void decide(true, true)}>Só ver</button>
-        <button class="outline danger" onclick={() => void decide(false, false)}>Recusar</button>
+        <button class="primary" onclick={() => void decide('control')}>Controlar</button>
+        <button class="outline" onclick={() => void decide('view_only')}>Só ver</button>
+        <button class="outline" onclick={() => void decide('timed_10m')}>Por 10 min</button>
+        <button class="outline" onclick={() => void decide('always_trust')}>Sempre para este PC</button>
+        <button class="outline danger" onclick={() => void decide('reject')}>Recusar</button>
       </div>
     </div>
   {/if}
@@ -188,9 +199,9 @@
         <input
           class="mono code-input"
           bind:value={targetInput}
-          placeholder="Código (ex.: 482-917) ou ID (KAZ-...)"
+          placeholder="ID de 9 dígitos (ex.: 482 917 305) ou senha temporária"
         />
-        <button type="submit" class="primary big-btn" disabled={!targetInput.trim()}>
+        <button type="submit" class="primary big-btn">
           <Play size={15} /> Conectar
         </button>
       </form>
@@ -265,37 +276,39 @@
       <p class="dim lead">{hostListenLabel}</p>
 
       <div class="code-panel">
-        <div class="code-label">Código desta sessão</div>
-        <div class="code-value mono">{status.access_code}</div>
+        <div class="code-label">Seu ID deste PC (fixo · 9 dígitos)</div>
+        <div class="code-value mono">{status.permanent_id}</div>
         <div class="btn-row center">
-          <button class="outline" onclick={copyCode}>
-            {#if copiedCode}<Check size={13} /> Copiado{:else}<Copy size={13} /> Copiar código{/if}
-          </button>
-          <button class="outline" onclick={onRenewCode}>
-            <RefreshCw size={13} /> Novo código
+          <button class="primary" onclick={copyPermId}>
+            {#if copiedPermId}<Check size={13} /> Copiado{:else}<Copy size={13} /> Copiar ID{/if}
           </button>
         </div>
       </div>
 
       <div class="id-strip">
         <div>
-          <div class="dim" style="font-size:11px">Meu ID permanente (para salvar nos seus PCs/Amigos)</div>
-          <strong class="mono perm-id">{status.permanent_id}</strong>
+          <div class="dim" style="font-size:11px">Senha temporária renovável desta sessão</div>
+          <strong class="mono perm-id">{status.access_code}</strong>
         </div>
-        <button class="outline" onclick={copyPermId}>
-          {#if copiedPermId}<Check size={12} /> Copiado{:else}<Copy size={12} /> Copiar ID{/if}
-        </button>
+        <div class="btn-row">
+          <button class="outline" onclick={copyCode}>
+            {#if copiedCode}<Check size={12} /> Copiado{:else}<Copy size={12} /> Copiar{/if}
+          </button>
+          <button class="outline" onclick={onRenewCode}>
+            <RefreshCw size={12} /> Renovar
+          </button>
+        </div>
       </div>
 
       <div class="host-actions">
         <button
-          class={status.host_running ? 'outline danger big-btn full' : 'primary big-btn full'}
+          class={status.host_running ? 'outline big-btn full' : 'primary big-btn full'}
           onclick={onToggleHost}
         >
           {#if status.host_running}
-            <Square size={14} /> Pausar acesso neste PC
+            <Square size={14} /> Aceitar conexões: LIGADO (clique para desligar)
           {:else}
-            <Play size={14} /> Permitir acesso a este PC
+            <Play size={14} /> Aceitar conexões: DESLIGADO (clique para ligar)
           {/if}
         </button>
       </div>

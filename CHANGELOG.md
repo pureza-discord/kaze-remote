@@ -4,6 +4,19 @@ Todas as entregas notáveis deste projeto serão registradas aqui, etapa por eta
 
 ---
 
+## [1.1.0] - 2026-12-15 (Fase B — Fluxo de Produto estilo AnyDesk)
+
+### Adicionado e Corrigido
+- **Host sempre ouvindo por padrão (estilo AnyDesk):** ao abrir o app, o Host inicia automaticamente em segundo plano na bandeja (`accept_connections = true`), removendo "Pausado" como pré-requisito; controlado por interruptor "Aceitar conexões" + opção "Iniciar com o Windows" (registro `HKCU\...\Run`, sem exigir admin).
+- **ID fixo de 9 dígitos (`482 917 305`) + senha temporária renovável:** derivação determinística do fingerprint Ed25519 com normalização automática (`482 917 305` / `482-917-305` / `482917305`).
+- **Pop-up de sistema sempre-no-topo com 5 opções (`host_ui.rs` + UI):** `"X quer conectar"` com **Controlar**, **Só ver**, **Por 10 min** (encerra automaticamente após 10 min), **Sempre para este PC** (salva em Dispositivos Confiáveis com auto-aprovação) e **Recusar**.
+- **Faixa fixa no Host durante sessão ativa (`HostBannerHandle`):** barra sempre-no-topo exibindo `"Alguém está controlando este PC (Nome) · Ctrl+Alt+Shift+End"` + botão vermelho **"Encerrar"**.
+- **Acesso desassistido com Argon2id + Dispositivos Confiáveis com revogação:** senha forte protegida com Argon2id (`POST /api/unattended/password`) e revogação instantânea (`POST /api/trusted/revoke`) em Configurações.
+- **Descoberta LAN multi-NIC + Fonte única de presença + Wake-on-LAN:** broadcast UDP direcionado em TODAS as sub-redes físicas (`scan_lan_peers_with_subnets`), heartbeat centralizado a cada 15 s (consistência 100% entre Home e Amigos) e botão **"Acordar e conectar"** (`POST /api/devices/wake-connect`).
+- **Correção de versão vazia em Config:** `Versão instalada` sempre preenchida a partir do binário (`v1.1.0`).
+
+---
+
 ## [1.0.5] - 2026-12-15
 
 ### Corrigido (Eliminação da Tela Piscando Preto + Mouse/Relay Responsivo)

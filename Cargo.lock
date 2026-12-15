@@ -986,6 +986,7 @@ dependencies = [
 name = "kaze-features"
 version = "1.0.5"
 dependencies = [
+ "argon2",
  "base64",
  "ed25519-dalek",
  "kaze-proto",

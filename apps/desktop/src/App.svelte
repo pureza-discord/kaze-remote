@@ -171,6 +171,9 @@
               onChangeChannel={async (ch) => { updateStatus = await api.setUpdateChannel(ch); }}
               onDownloadUpdate={async () => { updateStatus = await api.downloadUpdate(); }}
               onApplyUpdate={async (mode) => { updateStatus = await api.applyUpdate(mode); }}
+              appVersion={status.version}
+              trustedDevices={appState.trusted_devices ?? []}
+              onStateChanged={(next) => { appState = next; }}
             />
           {/if}
         {:else}

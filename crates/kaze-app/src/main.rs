@@ -25,13 +25,14 @@ use kaze_crypto::{generate_access_code, DeviceIdentity};
 use kaze_features::battery::read_battery_status;
 use kaze_features::donate::load_donate_info;
 use kaze_features::runtime_ipc::{
-    append_log, check_firewall_rule_for_host, logs_dir, open_folder_in_explorer,
-    permanent_device_id, read_host_status, request_firewall_rule_elevation, write_host_decision,
-    HostApprovalDecision, HostStatusSnapshot,
+    append_log, check_firewall_rule_for_host, logs_dir, normalize_device_id,
+    open_folder_in_explorer, permanent_device_id, read_host_status,
+    request_firewall_rule_elevation, write_host_decision, HostApprovalDecision,
+    HostStatusSnapshot,
 };
 use kaze_features::social::{
-    app_data_dir, build_share_invite, load_state, parse_deep_link, save_state, AppSettings,
-    AppState, FriendEntry, MyDevice,
+    app_data_dir, build_share_invite, hash_unattended_password, load_state, parse_deep_link,
+    save_state, set_windows_startup, AppSettings, AppState, FriendEntry, MyDevice,
 };
 use kaze_features::updater::{
     apply_verified_update_with_rollback, check_for_update, download_and_verify_setup,
@@ -41,8 +42,8 @@ use kaze_features::updater::{
 };
 use kaze_features::wol::send_wake_on_lan;
 use kaze_net::{
-    probe_cloudflare_wss_relay, probe_direct_quic, probe_direct_tcp_tls, scan_lan_peers,
-    DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DEFAULT_TCP_TLS_PORT,
+    probe_cloudflare_wss_relay, probe_direct_quic, probe_direct_tcp_tls,
+    scan_lan_peers_with_subnets, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DEFAULT_TCP_TLS_PORT,
 };
 use kaze_signaling::{
     discover_lan_ipv4s, discover_public_addr_and_nat, HttpResolveReq, HttpSignalingClient,
@@ -207,6 +208,25 @@ struct NewFriendReq {
 #[derive(Deserialize)]
 struct WolReq {
     mac: String,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UnattendedPasswordReq {
+    enabled: bool,
+    #[serde(default)]
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct StartupToggleReq {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct RevokeTrustedReq {
+    fingerprint: String,
 }
 
 #[derive(Deserialize)]
@@ -414,12 +434,73 @@ async fn main() -> anyhow::Result<()> {
 
     println!("KAZE_APP_URL={url}");
 
-    if auto_start_host {
+    // Fluxo estilo AnyDesk: Host SEMPRE ouvindo por padrão se `accept_connections == true` (ou --auto-start-host)
+    {
         let mut g = rt.lock().await;
-        if g.host_child.is_none() {
+        let should_start = auto_start_host || (!headless && g.app_state.settings.accept_connections);
+        if should_start && g.host_child.is_none() {
             g.host_child = spawn_host_child(&g);
-            append_log("kaze-app", "INFO", "Host reiniciado automaticamente (--auto-start-host)");
+            append_log(
+                "kaze-app",
+                "INFO",
+                "Host iniciado automaticamente (modo AnyDesk sempre ouvindo)",
+            );
         }
+    }
+
+    // Fonte única de verdade para presença online/offline (atualiza amigos + dispositivos a cada 15 s)
+    if !headless {
+        let rt_pres = rt.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loop {
+                let (sig_url, ids) = {
+                    let g = rt_pres.lock().await;
+                    let mut list: Vec<String> = Vec::new();
+                    for f in &g.app_state.friends {
+                        list.push(normalize_device_id(&f.code_or_fp));
+                    }
+                    for d in &g.app_state.devices {
+                        if !d.fingerprint.is_empty() {
+                            list.push(normalize_device_id(&d.fingerprint));
+                        }
+                    }
+                    (g.app_state.settings.signaling_url.clone(), list)
+                };
+                if !ids.is_empty() && sig_url.starts_with("http") {
+                    let items = tokio::task::spawn_blocking(move || {
+                        HttpSignalingClient::new(&sig_url)
+                            .query_presence(&ids)
+                            .unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let mut g = rt_pres.lock().await;
+                    for item in &items {
+                        let norm_item = normalize_device_id(&item.permanent_id);
+                        for f in &mut g.app_state.friends {
+                            if normalize_device_id(&f.code_or_fp) == norm_item {
+                                f.online = item.online;
+                                if let Some(addr) = item
+                                    .public_addr
+                                    .clone()
+                                    .or_else(|| item.local_addrs.first().cloned())
+                                {
+                                    f.last_addr = Some(addr);
+                                }
+                            }
+                        }
+                        for d in &mut g.app_state.devices {
+                            if normalize_device_id(&d.fingerprint) == norm_item {
+                                d.online = item.online;
+                            }
+                        }
+                    }
+                    let _ = save_state(&g.state_path, &g.app_state);
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
     }
 
     if let Some(target) = deep_link_target {
@@ -736,6 +817,8 @@ async fn handle_api(
             ("200 OK", "application/json", serde_json::to_vec(&inv).unwrap())
         }
         ("POST", "/api/host/start") => {
+            g.app_state.settings.accept_connections = true;
+            let _ = save_state(&g.state_path, &g.app_state);
             if !host_running {
                 g.host_child = spawn_host_child(&g);
             }
@@ -747,6 +830,8 @@ async fn handle_api(
             )
         }
         ("POST", "/api/host/stop") => {
+            g.app_state.settings.accept_connections = false;
+            let _ = save_state(&g.state_path, &g.app_state);
             if let Some(mut c) = g.host_child.take() {
                 let _ = c.kill();
             }
@@ -754,6 +839,123 @@ async fn handle_api(
                 "200 OK",
                 "application/json",
                 serde_json::to_vec(&serde_json::json!({ "running": false })).unwrap(),
+            )
+        }
+        ("POST", "/api/trusted/revoke") => {
+            if let Ok(req) = serde_json::from_slice::<RevokeTrustedReq>(body) {
+                g.app_state
+                    .trusted_devices
+                    .retain(|t| t.fingerprint != req.fingerprint);
+                let _ = save_state(&g.state_path, &g.app_state);
+                ("200 OK", "application/json", serde_json::to_vec(&g.app_state).unwrap())
+            } else {
+                ("400 Bad Request", "text/plain", b"fingerprint invalido".to_vec())
+            }
+        }
+        ("POST", "/api/unattended/password") => {
+            if let Ok(req) = serde_json::from_slice::<UnattendedPasswordReq>(body) {
+                g.app_state.settings.unattended_enabled = req.enabled;
+                if req.enabled && !req.password.trim().is_empty() {
+                    match hash_unattended_password(req.password.trim()) {
+                        Ok(h) => g.app_state.settings.unattended_password_hash = Some(h),
+                        Err(e) => return ("400 Bad Request", "text/plain", e.into_bytes()),
+                    }
+                } else if !req.enabled {
+                    g.app_state.settings.unattended_password_hash = None;
+                }
+                let _ = save_state(&g.state_path, &g.app_state);
+                (
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "unattended_enabled": g.app_state.settings.unattended_enabled,
+                        "has_password": g.app_state.settings.unattended_password_hash.is_some()
+                    }))
+                    .unwrap(),
+                )
+            } else {
+                ("400 Bad Request", "text/plain", b"requisicao invalida".to_vec())
+            }
+        }
+        ("POST", "/api/settings/startup") => {
+            if let Ok(req) = serde_json::from_slice::<StartupToggleReq>(body) {
+                match set_windows_startup(req.enabled) {
+                    Ok(()) => {
+                        g.app_state.settings.start_with_windows = req.enabled;
+                        let _ = save_state(&g.state_path, &g.app_state);
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::to_vec(&serde_json::json!({
+                                "ok": true,
+                                "start_with_windows": req.enabled
+                            }))
+                            .unwrap(),
+                        )
+                    }
+                    Err(e) => ("500 Internal Server Error", "text/plain", e.into_bytes()),
+                }
+            } else {
+                ("400 Bad Request", "text/plain", b"requisicao invalida".to_vec())
+            }
+        }
+        ("POST", "/api/devices/wake-connect") => {
+            let Ok(req) = serde_json::from_slice::<WolReq>(body) else {
+                return ("400 Bad Request", "text/plain", b"mac invalido".to_vec());
+            };
+            let sig_url = g.app_state.settings.signaling_url.clone();
+            let viewer_exe = sibling_exe("kaze-viewer.exe");
+            drop(g);
+            // Envia Magic Packet WOL no broadcast global e em todas as sub-redes físicas LAN (UDP 9)
+            let global_bcast = SocketAddr::from(([255, 255, 255, 255], 9));
+            if let Err(e) = send_wake_on_lan(&req.mac, global_bcast) {
+                return ("400 Bad Request", "text/plain", e.to_string().into_bytes());
+            }
+            for ip in discover_lan_ipv4s() {
+                let oct = ip.octets();
+                let sub_bcast = SocketAddr::from(([oct[0], oct[1], oct[2], 255], 9));
+                let _ = send_wake_on_lan(&req.mac, sub_bcast);
+            }
+            let target = req.target.unwrap_or_default().trim().to_string();
+            if !target.is_empty() {
+                let norm = normalize_device_id(&target);
+                tokio::spawn(async move {
+                    // Aguarda até 15s o PC acordar (sondando LAN/sinalização) e abre o Viewer automaticamente
+                    for _ in 0..5 {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        let sig_c = sig_url.clone();
+                        let id_c = norm.clone();
+                        let online = tokio::task::spawn_blocking(move || {
+                            HttpSignalingClient::new(&sig_c)
+                                .query_presence(&[id_c])
+                                .map(|v| v.first().map(|p| p.online).unwrap_or(false))
+                                .unwrap_or(false)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if online {
+                            break;
+                        }
+                    }
+                    if let Ok(ch) = Command::new(viewer_exe)
+                        .arg(&norm)
+                        .arg("--signal-url")
+                        .arg(&sig_url)
+                        .spawn()
+                    {
+                        attach_child_to_job(&ch);
+                    }
+                });
+            }
+            (
+                "200 OK",
+                "application/json",
+                serde_json::to_vec(&serde_json::json!({
+                    "ok": true,
+                    "message": "Pacote Wake-on-LAN enviado! Conectando automaticamente assim que o PC acordar..."
+                }))
+                .unwrap(),
             )
         }
         ("POST", "/api/host/decision") => {
@@ -977,18 +1179,22 @@ async fn handle_api(
             ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({ "ok": true })).unwrap())
         }
         ("POST", "/api/lan/scan") => {
+            let my_fp = g.fingerprint.clone();
             drop(g);
-            let peers = tokio::task::spawn_blocking(|| {
-                scan_lan_peers(DEFAULT_DISCOVERY_PORT, Duration::from_millis(900))
+            let peers = tokio::task::spawn_blocking(move || {
+                let lans = discover_lan_ipv4s();
+                scan_lan_peers_with_subnets(DEFAULT_DISCOVERY_PORT, &lans, Duration::from_millis(900))
             })
             .await
             .unwrap_or_default();
             let out: Vec<serde_json::Value> = peers
                 .into_iter()
+                .filter(|p| p.fingerprint != my_fp)
                 .map(|p| {
                     serde_json::json!({
                         "device_name": p.device_name,
                         "fingerprint": p.fingerprint,
+                        "permanent_id": p.permanent_id,
                         "addr": p.addr.to_string(),
                     })
                 })
@@ -1208,11 +1414,12 @@ async fn handle_api(
         }
         ("POST", "/api/viewer/connect") => {
             if let Ok(req) = serde_json::from_slice::<ConnectReq>(body) {
-                let target = if let Some(parsed) = parse_deep_link(&req.target) {
+                let raw_t = if let Some(parsed) = parse_deep_link(&req.target) {
                     parsed.addr.unwrap_or(parsed.code)
                 } else {
                     req.target
                 };
+                let target = normalize_device_id(&raw_t);
                 let sig_url = g.app_state.settings.signaling_url.clone();
                 let viewer_exe = sibling_exe("kaze-viewer.exe");
                 append_log("kaze-app", "INFO", &format!("Abrindo viewer para '{target}' via '{sig_url}'"));
