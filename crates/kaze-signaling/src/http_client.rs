@@ -145,6 +145,8 @@ pub struct HttpResolvedHost {
 pub struct HttpResolveResp {
     pub found: bool,
     pub reason: String,
+    #[serde(default)]
+    pub relay_session_id: Option<String>,
     pub host: Option<HttpResolvedHost>,
     #[serde(default)]
     pub device_name: Option<String>,
@@ -156,6 +158,9 @@ pub struct PunchSignal {
     pub client_fingerprint: String,
     pub client_local_addrs: Vec<String>,
     pub client_public_addr: Option<String>,
+    #[serde(default)]
+    pub relay_session_id: String,
+    #[serde(default)]
     pub ts_ms: u64,
 }
 

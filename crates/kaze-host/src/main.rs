@@ -1,18 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Daemon/Host nativo do Kaze Link:
-//! - Sem console visível em release; logs gravados em %APPDATA%\KazeLink\logs\kaze-host.log
-//! - Captura DXGI multi-monitor com troca ao vivo
-//! - H.264 Hardware (AMF / NVENC / QuickSync) por padrão + KazeTileLz4 4:4:4 para LAN
-//! - STUN público + UDP hole punching bilateral no MESMO socket do QUIC
-//! - Sinalização HTTPS (Cloudflare Workers) + status em tempo real + aprovação do dono
+//! - Escuta simultaneamente em 0.0.0.0 e [::] em UDP/QUIC (45891) e TCP/TLS 1.3 (45892)
+//! - Fallback automático por Relay WebSocket/HTTPS 443 via Cloudflare Workers (atravessa qualquer CGNAT)
+//! - Aprovação visível do dono via janela Win32 sempre-no-topo OU botão na interface Kaze Link
+//! - Captura DXGI multi-monitor + H.264 Hardware / KazeTileLz4 + prioridade absoluta do mouse do dono
+//! - Sem janela de console em release; logs em %APPDATA%\KazeLink\logs\kaze-host.log
 
-use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
 use kaze_audio::probe_audio_devices;
 use kaze_capture::{
     list_monitors, CaptureOutcome, DxgiCapturer, GdiCapturer, LatestFrameMailbox, ScreenCapturer,
@@ -30,9 +29,9 @@ use kaze_features::runtime_ipc::{
 use kaze_features::social::app_data_dir;
 use kaze_input::{OwnerPriorityGuard, PriorityHookHandle, WindowsInputInjector};
 use kaze_net::{
-    create_quic_server_with_socket, decode_datagram, punch_udp_hole, recv_control_msg,
-    run_lan_beacon_responder, send_control_msg, send_video_frame, InboundDatagram,
-    VideoChunkReassembler, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT,
+    create_quic_server_with_socket, create_tcp_tls_acceptor, punch_udp_hole,
+    run_lan_beacon_responder, ReceivedVideoFrame, SessionLink, TlsAcceptor, TransportPath,
+    DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DEFAULT_TCP_TLS_PORT,
 };
 use kaze_proto::{
     ControlMessage, ControlOwnerState, FpsTarget, InputAck, PermissionSet, PriorityMode,
@@ -42,14 +41,36 @@ use kaze_signaling::{
     discover_lan_ipv4s, discover_public_addr_and_nat, HttpHeartbeatReq, HttpRegisterReq,
     HttpSignalingClient, DEFAULT_SIGNALING_URL,
 };
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, MessageBoxW, PostMessageW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNO, WM_CLOSE,
+};
 
 struct Args {
     bind: SocketAddr,
+    tcp_port: u16,
     signal_url: String,
     access_code: Option<String>,
     permanent_id: Option<String>,
     data_dir: PathBuf,
+    fps: u32,
+    max_height: Option<u32>,
+    monitor_id: u32,
+    codec_pref: CodecPreference,
+    bitrate_kbps: u32,
+    owner_hold_ms: u64,
+    dry_run_input: bool,
+    synthetic: bool,
+    no_hook: bool,
+    auto_approve: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SessionCfg {
     fps: u32,
     max_height: Option<u32>,
     monitor_id: u32,
@@ -69,9 +90,21 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn parse_args() -> Args {
     let mut args = Args {
         bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_QUIC_PORT)),
+        tcp_port: DEFAULT_TCP_TLS_PORT,
         signal_url: std::env::var("KAZE_SIGNALING_URL")
             .unwrap_or_else(|_| DEFAULT_SIGNALING_URL.to_string()),
         access_code: None,
@@ -93,8 +126,16 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--bind" => {
                 if let Some(v) = it.next() {
-                    if let Ok(a) = v.parse() {
+                    if let Ok(a) = v.parse::<SocketAddr>() {
                         args.bind = a;
+                        args.tcp_port = a.port().saturating_add(1);
+                    }
+                }
+            }
+            "--tcp-port" => {
+                if let Some(v) = it.next() {
+                    if let Ok(p) = v.parse() {
+                        args.tcp_port = p;
                     }
                 }
             }
@@ -192,12 +233,26 @@ async fn main() -> anyhow::Result<()> {
     let audio_inv = probe_audio_devices();
     let monitors = list_monitors();
     let quic_port = args.bind.port();
+    let tcp_port = args.tcp_port;
+
+    let session_cfg = SessionCfg {
+        fps: args.fps,
+        max_height: args.max_height,
+        monitor_id: args.monitor_id,
+        codec_pref: args.codec_pref,
+        bitrate_kbps: args.bitrate_kbps,
+        owner_hold_ms: args.owner_hold_ms,
+        dry_run_input: args.dry_run_input,
+        synthetic: args.synthetic,
+        no_hook: args.no_hook,
+        auto_approve: args.auto_approve,
+    };
 
     append_log(
         "kaze-host",
         "INFO",
         &format!(
-            "Iniciando Host | device={host_name} | perm_id={perm_id} | code={access_code} | bind={} | hw_h264={} ({:?}) | monitors={} | audio={}/{}",
+            "Iniciando Host | device={host_name} | perm_id={perm_id} | code={access_code} | udp={} | tcp=0.0.0.0:{tcp_port} | hw_h264={} ({:?}) | monitors={} | audio={}/{}",
             args.bind,
             hw.h264_hw_available,
             hw.adapter_encoders,
@@ -207,7 +262,7 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
 
-    // 1) Abre o UdpSocket único que servirá para STUN + UDP hole punching + QUIC
+    // 1) Listener UDP/QUIC IPv4 (0.0.0.0:45891) — mesmo socket usado por STUN + UDP hole punch + QUIC
     let std_sock = match StdUdpSocket::bind(args.bind) {
         Ok(s) => s,
         Err(e) => {
@@ -218,6 +273,7 @@ async fn main() -> anyhow::Result<()> {
                 access_code: access_code.clone(),
                 permanent_id: perm_id.clone(),
                 bind_port: quic_port,
+                tcp_port,
                 last_event: format!("Porta UDP {quic_port} ocupada ou bloqueada: {e}"),
                 updated_at_unix: now_unix(),
                 ..Default::default()
@@ -226,6 +282,27 @@ async fn main() -> anyhow::Result<()> {
             return Err(e.into());
         }
     };
+
+    // Melhor esforço IPv6 UDP/QUIC ([::]:45891)
+    let mut ipv6_ok = false;
+    let quic_v6_endpoint = StdUdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), quic_port))
+        .ok()
+        .and_then(|s| create_quic_server_with_socket(s).ok());
+    if quic_v6_endpoint.is_some() {
+        ipv6_ok = true;
+    }
+
+    // 2) Listener TCP/TLS 1.3 (0.0.0.0:45892 + melhor esforço [::]:45892)
+    let tls_acceptor = create_tcp_tls_acceptor()?;
+    let tcp_v4 = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], tcp_port)))
+        .await
+        .ok();
+    let tcp_v6 = TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), tcp_port))
+        .await
+        .ok();
+    if tcp_v6.is_some() {
+        ipv6_ok = true;
+    }
 
     let lan_ips = discover_lan_ipv4s();
     let lan_addrs: Vec<String> = lan_ips
@@ -239,13 +316,18 @@ async fn main() -> anyhow::Result<()> {
         "kaze-host",
         "INFO",
         &format!(
-            "Rede detectada | lan={:?} | public={:?} | nat={} | firewall_ok={}",
-            lan_addrs, nat.public_addr, nat.nat_type, fw_ok
+            "Listeners ativos | udp=0.0.0.0:{quic_port} | tcp_v4={} | ipv6={} | lan={:?} | public={:?} | nat={} | firewall_ok={}",
+            tcp_v4.is_some(),
+            ipv6_ok,
+            lan_addrs,
+            nat.public_addr,
+            nat.nat_type,
+            fw_ok
         ),
     );
 
     let punch_sock = std_sock.try_clone()?;
-    let endpoint = create_quic_server_with_socket(std_sock)?;
+    let endpoint_v4 = create_quic_server_with_socket(std_sock)?;
 
     let status_arc = Arc::new(Mutex::new(HostStatusSnapshot {
         state: "waiting".into(),
@@ -253,6 +335,8 @@ async fn main() -> anyhow::Result<()> {
         access_code: access_code.clone(),
         permanent_id: perm_id.clone(),
         bind_port: quic_port,
+        tcp_port,
+        ipv6_listening: ipv6_ok,
         lan_addrs: lan_addrs.clone(),
         public_addr: nat.public_addr.map(|a| a.to_string()),
         nat_type: nat.nat_type.clone(),
@@ -263,7 +347,7 @@ async fn main() -> anyhow::Result<()> {
         firewall_rule_ok: fw_ok,
         pending_peer: None,
         connected_peer: None,
-        last_event: "Aguardando conexão (LAN / P2P)".into(),
+        last_event: format!("Ouvindo em UDP {quic_port} / TCP {tcp_port} + Relay 443"),
         updated_at_unix: now_unix(),
     }));
     {
@@ -271,7 +355,7 @@ async fn main() -> anyhow::Result<()> {
         write_host_status(&args.data_dir, &snap);
     }
 
-    // 2) Beacon de descoberta LAN (UDP 45890)
+    // 3) Beacon de descoberta LAN (UDP 45890)
     let fp_beacon = fp.clone();
     let name_beacon = host_name.clone();
     tokio::spawn(async move {
@@ -279,7 +363,43 @@ async fn main() -> anyhow::Result<()> {
             .await;
     });
 
-    // 3) Registro HTTPS no Cloudflare Worker + Heartbeat + Poll de UDP Hole Punching bilateral
+    // 4) Aceitação TCP/TLS IPv4
+    if let Some(listener) = tcp_v4 {
+        spawn_tcp_accept_loop(
+            listener,
+            tls_acceptor.clone(),
+            fp.clone(),
+            monitors.clone(),
+            session_cfg,
+            status_arc.clone(),
+            args.data_dir.clone(),
+        );
+    }
+    // 5) Aceitação TCP/TLS IPv6
+    if let Some(listener) = tcp_v6 {
+        spawn_tcp_accept_loop(
+            listener,
+            tls_acceptor.clone(),
+            fp.clone(),
+            monitors.clone(),
+            session_cfg,
+            status_arc.clone(),
+            args.data_dir.clone(),
+        );
+    }
+    // 6) Aceitação QUIC IPv6
+    if let Some(ep6) = quic_v6_endpoint {
+        spawn_quic_accept_loop(
+            ep6,
+            fp.clone(),
+            monitors.clone(),
+            session_cfg,
+            status_arc.clone(),
+            args.data_dir.clone(),
+        );
+    }
+
+    // 7) Sinalização HTTPS Cloudflare + Heartbeat + UDP Hole Punching + Fallback Relay WSS 443
     if args.signal_url.starts_with("http://") || args.signal_url.starts_with("https://") {
         let sig_url = args.signal_url.clone();
         let reg_req = HttpRegisterReq {
@@ -296,11 +416,12 @@ async fn main() -> anyhow::Result<()> {
         let data_dir_sig = args.data_dir.clone();
         let code_poll = access_code.clone();
         let pid_poll = perm_id.clone();
+        let fp_relay = fp.clone();
+        let mons_relay = monitors.clone();
 
         tokio::spawn(async move {
             let cli = HttpSignalingClient::new(&sig_url);
 
-            // Health + Registro inicial
             let health_res = tokio::task::spawn_blocking({
                 let c = cli.clone();
                 move || c.health()
@@ -323,7 +444,7 @@ async fn main() -> anyhow::Result<()> {
                         st.signaling_ok = true;
                         st.signaling_latency_ms = Some((lat * 10.0).round() / 10.0);
                         st.signaling_error = None;
-                        st.last_event = format!("Online na sinalização ({:.0} ms) — aguardando conexão", lat);
+                        st.last_event = format!("Ouvindo (sinalização {lat:.0} ms · Relay 443 pronto)");
                         append_log("kaze-host", "INFO", &format!("Registrado na sinalização {sig_url} ({lat:.1} ms)"));
                     }
                     (_, Err(e)) | (Err(e), _) => {
@@ -339,9 +460,8 @@ async fn main() -> anyhow::Result<()> {
 
             let mut last_hb = Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                tokio::time::sleep(Duration::from_millis(1000)).await;
 
-                // Poll de pedidos de hole punching
                 let punches = tokio::task::spawn_blocking({
                     let c = cli.clone();
                     let p = pid_poll.clone();
@@ -357,27 +477,30 @@ async fn main() -> anyhow::Result<()> {
                             "kaze-host",
                             "INFO",
                             &format!(
-                                "Sinal P2P recebido de {} (public={:?}, lan={:?}) — disparando UDP hole punch",
-                                punch.client_name, punch.client_public_addr, punch.client_local_addrs
+                                "Sinal recebido de {} (public={:?}, lan={:?}, relay='{}')",
+                                punch.client_name,
+                                punch.client_public_addr,
+                                punch.client_local_addrs,
+                                punch.relay_session_id
                             ),
                         );
                         {
                             let mut st = status_sig.lock().await;
                             if st.state == "waiting" {
                                 st.state = "incoming".into();
-                                st.last_event = format!("Tentativa P2P recebida de {}...", punch.client_name);
+                                st.last_event = format!("Tentativa de conexão de {}...", punch.client_name);
                                 st.updated_at_unix = now_unix();
                                 write_host_status(&data_dir_sig, &st);
                             }
                         }
+
+                        // A) Dispara UDP hole punching bilateral (para P2P direto quando possível)
                         if let Some(ref pub_s) = punch.client_public_addr {
                             if let Ok(addr) = pub_s.parse::<SocketAddr>() {
-                                let ps = punch_sock.try_clone();
-                                if let Ok(sock) = ps {
-                                    let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(sock) = punch_sock.try_clone() {
+                                    tokio::task::spawn_blocking(move || {
                                         punch_udp_hole(&sock, addr, 6);
-                                    })
-                                    .await;
+                                    });
                                 }
                             }
                         }
@@ -385,6 +508,69 @@ async fn main() -> anyhow::Result<()> {
                             if let Ok(addr) = lan_s.parse::<SocketAddr>() {
                                 let _ = punch_sock.send_to(b"KAZE_PUNCH", addr);
                             }
+                        }
+
+                        // B) Abre em paralelo a sala do Relay Cloudflare WebSocket 443!
+                        // Só ativa a sessão se o cliente enviar Hello pelo relay (caso LAN/P2P falhe).
+                        if !punch.relay_session_id.is_empty() {
+                            let relay_url = sig_url.clone();
+                            let relay_sid = punch.relay_session_id.clone();
+                            let fp_r = fp_relay.clone();
+                            let mons_r = mons_relay.clone();
+                            let st_r = status_sig.clone();
+                            let dir_r = data_dir_sig.clone();
+                            tokio::spawn(async move {
+                                match SessionLink::connect_cloudflare_relay(
+                                    &relay_url,
+                                    &relay_sid,
+                                    "host",
+                                    Duration::from_secs(10),
+                                )
+                                .await
+                                {
+                                    Ok(mut link) => {
+                                        append_log(
+                                            "kaze-host",
+                                            "INFO",
+                                            &format!("Relay WSS 443 conectado (sala {relay_sid}); aguardando Hello se cliente precisar de fallback"),
+                                        );
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(25),
+                                            link.ctrl_rx.recv(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(first_msg)) => {
+                                                append_log(
+                                                    "kaze-host",
+                                                    "INFO",
+                                                    &format!("Cliente escolheu Relay Cloudflare 443 (sala {relay_sid})"),
+                                                );
+                                                run_session_guarded(
+                                                    link,
+                                                    Some(first_msg),
+                                                    fp_r,
+                                                    mons_r,
+                                                    session_cfg,
+                                                    st_r,
+                                                    dir_r,
+                                                )
+                                                .await;
+                                            }
+                                            _ => {
+                                                link.close();
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        append_log(
+                                            "kaze-host",
+                                            "WARN",
+                                            &format!("Falha ao abrir Relay WSS 443 ({relay_sid}): {e}"),
+                                        );
+                                    }
+                                }
+                            });
                         }
                     }
                 }
@@ -418,75 +604,335 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // 4) Loop principal de aceitação QUIC
+    // 8) Loop principal QUIC IPv4
+    accept_quic_loop(
+        endpoint_v4,
+        fp,
+        monitors,
+        session_cfg,
+        status_arc,
+        args.data_dir,
+    )
+    .await;
+
+    Ok(())
+}
+
+fn spawn_quic_accept_loop(
+    endpoint: quinn::Endpoint,
+    fp: String,
+    monitors: Vec<kaze_proto::MonitorDescriptor>,
+    cfg: SessionCfg,
+    status_arc: Arc<Mutex<HostStatusSnapshot>>,
+    data_dir: PathBuf,
+) {
+    tokio::spawn(async move {
+        accept_quic_loop(endpoint, fp, monitors, cfg, status_arc, data_dir).await;
+    });
+}
+
+async fn accept_quic_loop(
+    endpoint: quinn::Endpoint,
+    fp: String,
+    monitors: Vec<kaze_proto::MonitorDescriptor>,
+    cfg: SessionCfg,
+    status_arc: Arc<Mutex<HostStatusSnapshot>>,
+    data_dir: PathBuf,
+) {
     while let Some(incoming) = endpoint.accept().await {
         let fp_conn = fp.clone();
         let monitors_conn = monitors.clone();
         let status_conn = status_arc.clone();
-        let data_dir_conn = args.data_dir.clone();
-        let cfg = SessionCfg {
-            fps: args.fps,
-            max_height: args.max_height,
-            monitor_id: args.monitor_id,
-            codec_pref: args.codec_pref,
-            bitrate_kbps: args.bitrate_kbps,
-            owner_hold_ms: args.owner_hold_ms,
-            dry_run_input: args.dry_run_input,
-            synthetic: args.synthetic,
-            no_hook: args.no_hook,
-            auto_approve: args.auto_approve,
-        };
+        let data_dir_conn = data_dir.clone();
         tokio::spawn(async move {
             match incoming.await {
                 Ok(conn) => {
-                    let peer_ip = conn.remote_address().to_string();
-                    append_log("kaze-host", "INFO", &format!("Conexão QUIC aceita de {peer_ip}"));
-                    if let Err(e) =
-                        handle_session(conn, fp_conn, monitors_conn, cfg, status_conn.clone(), data_dir_conn.clone()).await
-                    {
-                        append_log("kaze-host", "INFO", &format!("Sessão encerrada ({peer_ip}): {e}"));
+                    let remote = conn.remote_address();
+                    let path = if is_lan_ip(remote.ip()) {
+                        TransportPath::LanQuic
+                    } else {
+                        TransportPath::P2pQuic
+                    };
+                    append_log(
+                        "kaze-host",
+                        "INFO",
+                        &format!("Conexão {} aceita de {remote}", path.label_pt()),
+                    );
+                    match SessionLink::from_quic(conn, None, true, path).await {
+                        Ok(link) => {
+                            run_session_guarded(
+                                link,
+                                None,
+                                fp_conn,
+                                monitors_conn,
+                                cfg,
+                                status_conn,
+                                data_dir_conn,
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            append_log("kaze-host", "WARN", &format!("Erro abrindo SessionLink QUIC ({remote}): {e}"));
+                        }
                     }
-                    let mut st = status_conn.lock().await;
-                    st.state = "waiting".into();
-                    st.pending_peer = None;
-                    st.connected_peer = None;
-                    st.last_event = "Sessão encerrada — aguardando nova conexão".into();
-                    st.updated_at_unix = now_unix();
-                    write_host_status(&data_dir_conn, &st);
                 }
                 Err(e) => {
-                    append_log("kaze-host", "WARN", &format!("Erro no handshake QUIC: {e}"));
+                    append_log("kaze-host", "WARN", &format!("Erro handshake QUIC: {e}"));
                 }
             }
         });
     }
-    Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct SessionCfg {
-    fps: u32,
-    max_height: Option<u32>,
-    monitor_id: u32,
-    codec_pref: CodecPreference,
-    bitrate_kbps: u32,
-    owner_hold_ms: u64,
-    dry_run_input: bool,
-    synthetic: bool,
-    no_hook: bool,
-    auto_approve: bool,
+fn spawn_tcp_accept_loop(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    fp: String,
+    monitors: Vec<kaze_proto::MonitorDescriptor>,
+    cfg: SessionCfg,
+    status_arc: Arc<Mutex<HostStatusSnapshot>>,
+    data_dir: PathBuf,
+) {
+    tokio::spawn(async move {
+        while let Ok((tcp, peer)) = listener.accept().await {
+            let _ = tcp.set_nodelay(true);
+            let acc = acceptor.clone();
+            let fp_c = fp.clone();
+            let mons_c = monitors.clone();
+            let st_c = status_arc.clone();
+            let dir_c = data_dir.clone();
+            tokio::spawn(async move {
+                match acc.accept(tcp).await {
+                    Ok(tls) => {
+                        append_log(
+                            "kaze-host",
+                            "INFO",
+                            &format!("Conexão LAN Direta (TCP/TLS) aceita de {peer}"),
+                        );
+                        let link = SessionLink::from_framed_stream(
+                            tls,
+                            peer.to_string(),
+                            TransportPath::LanTcpTls,
+                        );
+                        run_session_guarded(link, None, fp_c, mons_c, cfg, st_c, dir_c).await;
+                    }
+                    Err(e) => {
+                        append_log("kaze-host", "WARN", &format!("Erro TLS TCP ({peer}): {e}"));
+                    }
+                }
+            });
+        }
+    });
+}
+
+async fn run_session_guarded(
+    link: SessionLink,
+    first_hello: Option<ControlMessage>,
+    fingerprint: String,
+    monitors: Vec<kaze_proto::MonitorDescriptor>,
+    cfg: SessionCfg,
+    status_arc: Arc<Mutex<HostStatusSnapshot>>,
+    data_dir: PathBuf,
+) {
+    let peer = link.peer_label.clone();
+    let path_label = link.path.label_pt();
+    if let Err(e) = handle_session(
+        link,
+        first_hello,
+        fingerprint,
+        monitors,
+        cfg,
+        status_arc.clone(),
+        data_dir.clone(),
+    )
+    .await
+    {
+        append_log(
+            "kaze-host",
+            "INFO",
+            &format!("Sessão encerrada ({peer} via {path_label}): {e}"),
+        );
+    }
+    let mut st = status_arc.lock().await;
+    st.state = "waiting".into();
+    st.pending_peer = None;
+    st.connected_peer = None;
+    st.last_event = "Sessão encerrada — aguardando nova conexão".into();
+    st.updated_at_unix = now_unix();
+    write_host_status(&data_dir, &st);
+}
+
+/// Abre um diálogo nativo Win32 sempre-no-topo para aprovar conexão mesmo com o app na bandeja.
+fn spawn_native_approval_popup(
+    client_name: String,
+    peer_addr: String,
+    path_label: String,
+    tx: tokio::sync::oneshot::Sender<bool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("kaze-approve-popup".into())
+        .spawn(move || {
+            let title = "Kaze Link — Pedido de Acesso";
+            let body = format!(
+                "{client_name} quer controlar este computador.\n\nOrigem: {peer_addr}\nCaminho: {path_label}\n\nDeseja PERMITIR o acesso agora?"
+            );
+            let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+            let res = unsafe {
+                MessageBoxW(
+                    None,
+                    PCWSTR(body_w.as_ptr()),
+                    PCWSTR(title_w.as_ptr()),
+                    MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+                )
+            };
+            let _ = tx.send(res == IDYES);
+        });
+}
+
+fn close_native_approval_popup() {
+    let title_w: Vec<u16> = "Kaze Link — Pedido de Acesso"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 async fn handle_session(
-    conn: quinn::Connection,
+    mut link: SessionLink,
+    first_hello: Option<ControlMessage>,
     fingerprint: String,
     monitors: Vec<kaze_proto::MonitorDescriptor>,
     cfg: SessionCfg,
     status_arc: Arc<Mutex<HostStatusSnapshot>>,
     data_dir: PathBuf,
 ) -> anyhow::Result<()> {
-    let running = Arc::new(AtomicBool::new(true));
+    let path = link.path;
+    let path_label = path.label_pt().to_string();
+    let peer_addr = link.peer_label.clone();
+
+    let hello = match first_hello {
+        Some(m) => m,
+        None => tokio::time::timeout(Duration::from_secs(12), link.ctrl_rx.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("timeout aguardando Hello do cliente"))?
+            .ok_or_else(|| anyhow::anyhow!("canal de controle fechado antes do Hello"))?,
+    };
+
+    let (client_name, client_fp) = match &hello {
+        ControlMessage::Hello {
+            device_name,
+            fingerprint,
+            ..
+        } => (device_name.clone(), fingerprint.clone()),
+        _ => ("Cliente".into(), String::new()),
+    };
+
     let guard = Arc::new(OwnerPriorityGuard::new(cfg.owner_hold_ms));
+
+    // Aprovação explícita do dono (corrida entre janela Win32 sempre-no-topo e botões na UI web)
+    if !cfg.auto_approve {
+        let req_id = format!("req-{}-{}", now_unix(), std::process::id());
+        {
+            let mut st = status_arc.lock().await;
+            st.state = "awaiting_approval".into();
+            st.pending_peer = Some(PendingPeerInfo {
+                request_id: req_id.clone(),
+                device_name: client_name.clone(),
+                fingerprint: client_fp.clone(),
+                remote_addr: peer_addr.clone(),
+                transport_path: path_label.clone(),
+                requested_at_unix: now_unix(),
+            });
+            st.last_event = format!("{client_name} quer conectar ({path_label}) — aguardando aprovação");
+            st.updated_at_unix = now_unix();
+            write_host_status(&data_dir, &st);
+        }
+        append_log(
+            "kaze-host",
+            "INFO",
+            &format!("Aguardando aprovação do dono para {client_name} ({peer_addr} via {path_label})"),
+        );
+
+        let (popup_tx, mut popup_rx) = tokio::sync::oneshot::channel::<bool>();
+        spawn_native_approval_popup(
+            client_name.clone(),
+            peer_addr.clone(),
+            path_label.clone(),
+            popup_tx,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut approved = false;
+        let mut view_only = false;
+        while Instant::now() < deadline {
+            if let Ok(ok) = popup_rx.try_recv() {
+                approved = ok;
+                break;
+            }
+            if let Some(dec) = take_host_decision(&data_dir, &req_id) {
+                approved = dec.approved;
+                view_only = dec.view_only;
+                close_native_approval_popup();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        close_native_approval_popup();
+
+        if !approved {
+            append_log(
+                "kaze-host",
+                "WARN",
+                &format!("Conexão recusada ou expirada para {client_name}"),
+            );
+            let _ = link.sender.send_control(ControlMessage::Disconnect {
+                reason: "Conexão recusada pelo dono do computador ou tempo esgotado.".into(),
+            });
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            link.close();
+            return Ok(());
+        }
+        guard.set_view_only(view_only);
+    }
+
+    // Envia Hello do host + lista de monitores
+    link.sender.send_control(ControlMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Kaze-Host".into()),
+        fingerprint,
+    })?;
+    link.sender.send_control(ControlMessage::MonitorList(monitors))?;
+
+    {
+        let mut st = status_arc.lock().await;
+        st.state = "connected".into();
+        st.pending_peer = None;
+        st.connected_peer = Some(ConnectedPeerInfo {
+            device_name: client_name.clone(),
+            fingerprint: client_fp,
+            remote_addr: peer_addr.clone(),
+            transport_path: path_label.clone(),
+            connected_at_unix: now_unix(),
+            control_state: format!("{:?}", guard.current_state()),
+        });
+        st.last_event = format!("Conectado com {client_name} via {path_label}");
+        st.updated_at_unix = now_unix();
+        write_host_status(&data_dir, &st);
+    }
+    append_log(
+        "kaze-host",
+        "INFO",
+        &format!("Sessão aprovada com {client_name} via {path_label}"),
+    );
+
+    let running = Arc::new(AtomicBool::new(true));
     let _hook = if !cfg.no_hook {
         PriorityHookHandle::start(guard.clone()).ok()
     } else {
@@ -496,182 +942,106 @@ async fn handle_session(
     let selected_monitor = Arc::new(AtomicU32::new(cfg.monitor_id));
     let keyframe_req = Arc::new(AtomicBool::new(true));
     let perms = Arc::new(Mutex::new(PermissionSet::default()));
-    let adaptive = Arc::new(Mutex::new(AdaptiveController::new(
+
+    // Em Relay 443 começamos em 720p30 suave (usuário pode subir p/ 1080p na barra do viewer)
+    let init_preset = if path.is_relay() {
+        QualityPreset::Hd720
+    } else {
         match cfg.max_height {
             Some(2160) => QualityPreset::Uhd4K,
             Some(1440) => QualityPreset::Qhd2K,
             Some(720) => QualityPreset::Hd720,
             Some(_) => QualityPreset::Fhd1080,
             None => QualityPreset::Auto,
-        },
-        FpsTarget::Max(cfg.fps as u16),
+        }
+    };
+    let init_fps_target = if path.is_relay() {
+        FpsTarget::Fps30
+    } else {
+        FpsTarget::Max(cfg.fps as u16)
+    };
+    let adaptive = Arc::new(Mutex::new(AdaptiveController::new(
+        init_preset,
+        init_fps_target,
         PriorityMode::Fluidity,
     )));
 
-    let peer_addr = conn.remote_address().to_string();
-    let mut ctrl_send_opt = None;
-
-    if let Ok((mut send, mut recv)) = conn.accept_bi().await {
-        let hello = recv_control_msg(&mut recv).await?;
-        let (client_name, client_fp) = match &hello {
-            ControlMessage::Hello {
-                device_name,
-                fingerprint,
-                ..
-            } => (device_name.clone(), fingerprint.clone()),
-            _ => ("Cliente".into(), String::new()),
-        };
-
-        // Aprovação explícita do dono (a menos que --auto-approve esteja ativo)
-        if !cfg.auto_approve {
-            let req_id = format!("req-{}-{}", now_unix(), std::process::id());
-            {
-                let mut st = status_arc.lock().await;
-                st.state = "awaiting_approval".into();
-                st.pending_peer = Some(PendingPeerInfo {
-                    request_id: req_id.clone(),
-                    device_name: client_name.clone(),
-                    fingerprint: client_fp.clone(),
-                    remote_addr: peer_addr.clone(),
-                    requested_at_unix: now_unix(),
-                });
-                st.last_event = format!("Pedindo aprovação para {client_name} ({peer_addr})");
-                st.updated_at_unix = now_unix();
-                write_host_status(&data_dir, &st);
-            }
-            append_log("kaze-host", "INFO", &format!("Aguardando aprovação do dono para {client_name} ({peer_addr})"));
-
-            let deadline = Instant::now() + Duration::from_secs(45);
-            let mut approved = false;
-            let mut view_only = false;
-            while Instant::now() < deadline {
-                if let Some(dec) = take_host_decision(&data_dir, &req_id) {
-                    approved = dec.approved;
-                    view_only = dec.view_only;
+    // 1) Task de comandos de controle vindos do Viewer
+    let sender_ctrl = link.sender.clone();
+    let mon_ctrl = selected_monitor.clone();
+    let kf_ctrl = keyframe_req.clone();
+    let abr_ctrl = adaptive.clone();
+    let perm_ctrl = perms.clone();
+    let guard_ctrl = guard.clone();
+    let run_ctrl = running.clone();
+    let mut ctrl_rx = link.ctrl_rx;
+    let ctrl_task = tokio::spawn(async move {
+        while run_ctrl.load(Ordering::Relaxed) {
+            match ctrl_rx.recv().await {
+                Some(ControlMessage::SelectMonitor { monitor_id }) => {
+                    mon_ctrl.store(monitor_id, Ordering::Relaxed);
+                    kf_ctrl.store(true, Ordering::Relaxed);
+                }
+                Some(ControlMessage::QualityUpdate {
+                    preset,
+                    fps,
+                    priority,
+                }) => {
+                    abr_ctrl.lock().await.update_preferences(preset, fps, priority);
+                    kf_ctrl.store(true, Ordering::Relaxed);
+                }
+                Some(ControlMessage::PermissionUpdate(next_p)) => {
+                    guard_ctrl.set_view_only(!next_p.control_input);
+                    *perm_ctrl.lock().await = next_p;
+                    let st = guard_ctrl.current_state();
+                    let _ = sender_ctrl.send_control(ControlMessage::OwnerStateChanged(st));
+                }
+                Some(ControlMessage::RequestKeyframe) => {
+                    kf_ctrl.store(true, Ordering::Relaxed);
+                }
+                Some(ControlMessage::Disconnect { .. }) | None => {
+                    run_ctrl.store(false, Ordering::SeqCst);
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                _ => {}
             }
-            if !approved {
-                append_log("kaze-host", "WARN", &format!("Conexão recusada ou expirada para {client_name}"));
-                let _ = send_control_msg(
-                    &mut send,
-                    &ControlMessage::Disconnect {
-                        reason: "Conexão recusada pelo dono do computador ou tempo esgotado.".into(),
-                    },
-                )
-                .await;
-                conn.close(1u32.into(), b"rejected");
-                return Ok(());
-            }
-            guard.set_view_only(view_only);
         }
+    });
 
-        send_control_msg(
-            &mut send,
-            &ControlMessage::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Kaze-Host".into()),
-                fingerprint,
-            },
-        )
-        .await?;
-        send_control_msg(&mut send, &ControlMessage::MonitorList(monitors)).await?;
-
-        {
-            let mut st = status_arc.lock().await;
-            st.state = "connected".into();
-            st.pending_peer = None;
-            st.connected_peer = Some(ConnectedPeerInfo {
-                device_name: client_name.clone(),
-                fingerprint: client_fp,
-                remote_addr: peer_addr.clone(),
-                connected_at_unix: now_unix(),
-                control_state: format!("{:?}", guard.current_state()),
-            });
-            st.last_event = format!("Conectado com {client_name} ({peer_addr})");
-            st.updated_at_unix = now_unix();
-            write_host_status(&data_dir, &st);
+    // 2) Monitor do estado de prioridade do mouse do dono
+    let sender_mon = link.sender.clone();
+    let g_mon = guard.clone();
+    let r_mon = running.clone();
+    let st_mon = status_arc.clone();
+    let dir_mon = data_dir.clone();
+    let owner_mon_task = tokio::spawn(async move {
+        let mut last_state = g_mon.current_state();
+        while r_mon.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let cur = g_mon.current_state();
+            if cur != last_state {
+                last_state = cur;
+                let _ = sender_mon.send_control(ControlMessage::OwnerStateChanged(cur));
+                let mut snap = st_mon.lock().await;
+                if let Some(cp) = snap.connected_peer.as_mut() {
+                    cp.control_state = match cur {
+                        ControlOwnerState::RemoteActive => "Remoto ativo".into(),
+                        ControlOwnerState::OwnerPriority { .. } => "Dono no controle".into(),
+                        ControlOwnerState::ViewOnly => "Somente visualização".into(),
+                    };
+                }
+                snap.updated_at_unix = now_unix();
+                write_host_status(&dir_mon, &snap);
+            }
         }
+    });
 
-        let send_arc = Arc::new(Mutex::new(send));
-        ctrl_send_opt = Some(send_arc.clone());
-
-        let mon_ctrl = selected_monitor.clone();
-        let kf_ctrl = keyframe_req.clone();
-        let abr_ctrl = adaptive.clone();
-        let perm_ctrl = perms.clone();
-        let guard_ctrl = guard.clone();
-        let run_ctrl = running.clone();
-        tokio::spawn(async move {
-            while run_ctrl.load(Ordering::Relaxed) {
-                match recv_control_msg(&mut recv).await {
-                    Ok(ControlMessage::SelectMonitor { monitor_id }) => {
-                        mon_ctrl.store(monitor_id, Ordering::Relaxed);
-                        kf_ctrl.store(true, Ordering::Relaxed);
-                    }
-                    Ok(ControlMessage::QualityUpdate {
-                        preset,
-                        fps,
-                        priority,
-                    }) => {
-                        abr_ctrl.lock().await.update_preferences(preset, fps, priority);
-                        kf_ctrl.store(true, Ordering::Relaxed);
-                    }
-                    Ok(ControlMessage::PermissionUpdate(next_p)) => {
-                        guard_ctrl.set_view_only(!next_p.control_input);
-                        *perm_ctrl.lock().await = next_p;
-                        let st = guard_ctrl.current_state();
-                        let mut s = send_arc.lock().await;
-                        let _ = send_control_msg(&mut s, &ControlMessage::OwnerStateChanged(st)).await;
-                    }
-                    Ok(ControlMessage::RequestKeyframe) => {
-                        kf_ctrl.store(true, Ordering::Relaxed);
-                    }
-                    Ok(ControlMessage::Disconnect { .. }) | Err(_) => {
-                        run_ctrl.store(false, Ordering::SeqCst);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        });
-    }
-
-    if let Some(send_arc) = ctrl_send_opt {
-        let g_mon = guard.clone();
-        let r_mon = running.clone();
-        let st_mon = status_arc.clone();
-        let dir_mon = data_dir.clone();
-        tokio::spawn(async move {
-            let mut last_state = g_mon.current_state();
-            while r_mon.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                let cur = g_mon.current_state();
-                if cur != last_state {
-                    last_state = cur;
-                    let mut s = send_arc.lock().await;
-                    let _ = send_control_msg(&mut s, &ControlMessage::OwnerStateChanged(cur)).await;
-                    let mut snap = st_mon.lock().await;
-                    if let Some(cp) = snap.connected_peer.as_mut() {
-                        cp.control_state = match cur {
-                            ControlOwnerState::RemoteActive => "Remoto ativo".into(),
-                            ControlOwnerState::OwnerPriority { .. } => "Dono no controle".into(),
-                            ControlOwnerState::ViewOnly => "Somente visualização".into(),
-                        };
-                    }
-                    snap.updated_at_unix = now_unix();
-                    write_host_status(&dir_mon, &snap);
-                }
-            }
-        });
-    }
-
+    // 3) Thread de captura DXGI / GDI
     let mailbox = Arc::new(LatestFrameMailbox::new());
     let cap_mailbox = mailbox.clone();
     let cap_running = running.clone();
     let cap_monitor = selected_monitor.clone();
-    let init_fps = cfg.fps;
+    let cap_fps = if path.is_relay() { cfg.fps.min(30) } else { cfg.fps };
     let synthetic = cfg.synthetic;
 
     let cap_thread = std::thread::Builder::new()
@@ -697,55 +1067,55 @@ async fn handle_session(
                     }
                 }
                 let elapsed = tick.elapsed();
-                let target_step = Duration::from_secs_f64(1.0 / init_fps.max(1) as f64);
+                let target_step = Duration::from_secs_f64(1.0 / cap_fps.max(1) as f64);
                 if elapsed < target_step {
                     std::thread::sleep(target_step - elapsed);
                 }
             }
         })?;
 
-    let input_conn = conn.clone();
+    // 4) Task de injeção de input (mouse/teclado) prioritária sobre todos os transportes
+    let sender_inp = link.sender.clone();
     let input_guard = guard.clone();
     let input_running = running.clone();
     let dry_run_input = cfg.dry_run_input;
+    let mut input_rx = link.input_rx;
     let input_task = tokio::spawn(async move {
         let injector = WindowsInputInjector::new(dry_run_input);
-        let mut reassembler = VideoChunkReassembler::new();
         while input_running.load(Ordering::Relaxed) {
-            match input_conn.read_datagram().await {
-                Ok(bytes) => {
-                    if let Ok(Some(InboundDatagram::Input(inp))) =
-                        decode_datagram(&bytes, &mut reassembler)
-                    {
-                        let t0 = Instant::now();
-                        let state = injector.inject(inp.event, &input_guard);
-                        let inject_us = t0.elapsed().as_micros() as u32;
-                        let ack = InputAck {
-                            seq: inp.seq,
-                            echo_client_ts_us: inp.client_ts_us,
-                            host_inject_us: inject_us,
-                            control_state: state,
-                        };
-                        let _ = input_conn.send_datagram(Bytes::from(ack.encode()));
-                        if input_guard.is_emergency_triggered() {
-                            input_running.store(false, Ordering::SeqCst);
-                            input_conn.close(0u32.into(), b"emergency-stop");
-                            break;
-                        }
+            match input_rx.recv().await {
+                Some(inp) => {
+                    let t0 = Instant::now();
+                    let state = injector.inject(inp.event, &input_guard);
+                    let inject_us = t0.elapsed().as_micros() as u32;
+                    sender_inp.send_input_ack(InputAck {
+                        seq: inp.seq,
+                        echo_client_ts_us: inp.client_ts_us,
+                        host_inject_us: inject_us,
+                        control_state: state,
+                    });
+                    if input_guard.is_emergency_triggered() {
+                        input_running.store(false, Ordering::SeqCst);
+                        sender_inp.close();
+                        break;
                     }
                 }
-                Err(_) => break,
+                None => break,
             }
         }
     });
 
-    let mut abr_tick = Instant::now();
+    // 5) Thread de encode de vídeo
     let mut cur_target = adaptive.lock().await.step(NetworkTelemetry {
-        rtt_ms: 2.0,
+        rtt_ms: if path.is_relay() { 45.0 } else { 2.0 },
         loss_ratio: 0.0,
         encode_ms: 2.0,
     });
-    let init_bps = (cfg.bitrate_kbps * 1000).min(8_000_000);
+    let init_bps = if path.is_relay() {
+        2_200_000
+    } else {
+        (cfg.bitrate_kbps * 1000).min(8_000_000)
+    };
     let enc_params = Arc::new(std::sync::Mutex::new((
         cur_target.max_height,
         cur_target.target_fps,
@@ -760,7 +1130,12 @@ async fn handle_session(
     let enc_kf = keyframe_req.clone();
     let enc_params_t = enc_params.clone();
     let enc_us_t = last_enc_us.clone();
-    let codec_pref = cfg.codec_pref;
+    // Em Relay 443 preferimos H.264 por ser 5-10x menor por frame do que tiles brutos
+    let codec_pref = if path.is_relay() && matches!(cfg.codec_pref, CodecPreference::Auto) {
+        CodecPreference::H264
+    } else {
+        cfg.codec_pref
+    };
     let enc_thread = std::thread::Builder::new()
         .name("kaze-encode".into())
         .spawn(move || {
@@ -785,64 +1160,68 @@ async fn handle_session(
             }
         })?;
 
-    let mut abr_interval = tokio::time::interval(Duration::from_millis(250));
-    while running.load(Ordering::Relaxed) {
+    // 6) Loop de envio zero-fila + ajuste ABR
+    let mut abr_interval = tokio::time::interval(Duration::from_millis(300));
+    let mut dropped_streak = 0u32;
+    while running.load(Ordering::Relaxed) && !link.sender.is_closed() {
         if guard.is_emergency_triggered() {
-            conn.close(0u32.into(), b"emergency-stop");
+            let _ = link.sender.send_control(ControlMessage::Disconnect {
+                reason: "Sessão cortada pelo atalho de emergência do host.".into(),
+            });
+            link.sender.close();
             break;
         }
         tokio::select! {
             _ = abr_interval.tick() => {
-                if abr_tick.elapsed() >= Duration::from_millis(240) {
-                    let stats = conn.stats();
-                    let sent = stats.path.sent_packets.max(1) as f32;
-                    let loss_ratio = (stats.path.lost_packets as f32 / sent).clamp(0.0, 1.0);
-                    let rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
-                    let enc_ms = last_enc_us.load(Ordering::Relaxed) as f64 / 1000.0;
-                    cur_target = adaptive.lock().await.step(NetworkTelemetry {
-                        rtt_ms,
-                        loss_ratio,
-                        encode_ms: enc_ms,
-                    });
-                    let target_bps = match (cur_target.max_height.unwrap_or(1080), cur_target.quant_step) {
-                        (h, 0) if h >= 2160 => 14_000_000,
-                        (h, 0) if h >= 1440 => 9_000_000,
-                        (_, 0) => (cfg.bitrate_kbps * 1000).min(8_000_000),
-                        (_, 1) => 3_500_000,
-                        (_, 2) => 2_000_000,
-                        _ => 1_200_000,
-                    };
-                    *enc_params.lock().unwrap() = (
-                        cur_target.max_height,
-                        cur_target.target_fps,
-                        cur_target.quant_step,
-                        target_bps,
-                    );
-                    abr_tick = Instant::now();
+                let enc_ms = last_enc_us.load(Ordering::Relaxed) as f64 / 1000.0;
+                let loss_est = if dropped_streak >= 3 { 0.08 } else { 0.0 };
+                let rtt_est = if path.is_relay() { 45.0 } else { 4.0 };
+                cur_target = adaptive.lock().await.step(NetworkTelemetry {
+                    rtt_ms: rtt_est,
+                    loss_ratio: loss_est,
+                    encode_ms: enc_ms,
+                });
+                let max_cap = if path.is_relay() { 3_200_000 } else { 14_000_000 };
+                let target_bps = match (cur_target.max_height.unwrap_or(1080), cur_target.quant_step) {
+                    (h, 0) if h >= 2160 => 14_000_000,
+                    (h, 0) if h >= 1440 => 9_000_000,
+                    (_, 0) => (cfg.bitrate_kbps * 1000).min(8_000_000),
+                    (_, 1) => 3_000_000,
+                    (_, 2) => 1_800_000,
+                    _ => 1_100_000,
                 }
+                .min(max_cap);
+                *enc_params.lock().unwrap() = (
+                    cur_target.max_height,
+                    cur_target.target_fps,
+                    cur_target.quant_step,
+                    target_bps,
+                );
+                dropped_streak = 0;
             }
             maybe_enc = rx_enc.recv() => {
                 let Some(enc) = maybe_enc else { break };
-                if send_video_frame(
-                    &conn,
-                    enc.frame_id,
-                    enc.capture_ts_us,
-                    enc.width as u16,
-                    enc.height as u16,
-                    enc.codec,
-                    enc.keyframe,
-                    &enc.payload,
-                )
-                .await
-                .is_err()
-                {
-                    break;
+                let vf = ReceivedVideoFrame {
+                    frame_id: enc.frame_id,
+                    capture_ts_us: enc.capture_ts_us,
+                    width: enc.width as u16,
+                    height: enc.height as u16,
+                    codec: enc.codec,
+                    keyframe: enc.keyframe,
+                    payload: enc.payload,
+                };
+                if !link.sender.try_send_video(vf) {
+                    dropped_streak = dropped_streak.saturating_add(1);
+                    keyframe_req.store(true, Ordering::Relaxed);
                 }
             }
         }
     }
 
     running.store(false, Ordering::SeqCst);
+    link.sender.close();
+    ctrl_task.abort();
+    owner_mon_task.abort();
     input_task.abort();
     let _ = cap_thread.join();
     let _ = enc_thread.join();

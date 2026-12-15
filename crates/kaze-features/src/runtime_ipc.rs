@@ -55,6 +55,8 @@ pub struct PendingPeerInfo {
     pub device_name: String,
     pub fingerprint: String,
     pub remote_addr: String,
+    #[serde(default)]
+    pub transport_path: String,
     pub requested_at_unix: u64,
 }
 
@@ -63,6 +65,8 @@ pub struct ConnectedPeerInfo {
     pub device_name: String,
     pub fingerprint: String,
     pub remote_addr: String,
+    #[serde(default)]
+    pub transport_path: String,
     pub connected_at_unix: u64,
     pub control_state: String,
 }
@@ -75,6 +79,10 @@ pub struct HostStatusSnapshot {
     pub access_code: String,
     pub permanent_id: String,
     pub bind_port: u16,
+    #[serde(default)]
+    pub tcp_port: u16,
+    #[serde(default)]
+    pub ipv6_listening: bool,
     pub lan_addrs: Vec<String>,
     pub public_addr: Option<String>,
     pub nat_type: String,
@@ -97,6 +105,8 @@ impl Default for HostStatusSnapshot {
             access_code: String::new(),
             permanent_id: String::new(),
             bind_port: 45891,
+            tcp_port: 45892,
+            ipv6_listening: false,
             lan_addrs: Vec::new(),
             public_addr: None,
             nat_type: "Desconhecido".into(),
@@ -186,8 +196,9 @@ pub fn request_firewall_rule_elevation(host_exe: &Path, port: u16) -> Result<(),
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let exe_str = host_exe.to_string_lossy().replace('"', "");
+    let tcp_port = port.saturating_add(1);
     let ps_cmd = format!(
-        "-NoProfile -WindowStyle Hidden -Command \"netsh advfirewall firewall delete rule name='Kaze Link Host (QUIC/UDP)' | Out-Null; netsh advfirewall firewall add rule name='Kaze Link Host (QUIC/UDP)' dir=in action=allow program='{exe_str}' protocol=UDP localport={port} enable=yes profile=any; netsh advfirewall firewall add rule name='Kaze Link Host (LAN Discovery)' dir=in action=allow program='{exe_str}' protocol=UDP localport=45890 enable=yes profile=any\""
+        "-NoProfile -WindowStyle Hidden -Command \"netsh advfirewall firewall delete rule name='Kaze Link Host (QUIC/UDP)' | Out-Null; netsh advfirewall firewall delete rule name='Kaze Link Host (TCP/TLS)' | Out-Null; netsh advfirewall firewall delete rule name='Kaze Link Host (LAN Discovery)' | Out-Null; netsh advfirewall firewall add rule name='Kaze Link Host (QUIC/UDP)' dir=in action=allow program='{exe_str}' protocol=UDP localport={port} enable=yes profile=any; netsh advfirewall firewall add rule name='Kaze Link Host (TCP/TLS)' dir=in action=allow program='{exe_str}' protocol=TCP localport={tcp_port} enable=yes profile=any; netsh advfirewall firewall add rule name='Kaze Link Host (LAN Discovery)' dir=in action=allow program='{exe_str}' protocol=UDP localport=45890 enable=yes profile=any\""
     );
 
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();

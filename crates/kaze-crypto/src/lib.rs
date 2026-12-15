@@ -119,6 +119,30 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// Constrói configuração rustls TLS 1.3 para transporte TCP/TLS (LAN direta fallback).
+pub fn build_rustls_server_config(tls: &EphemeralTls) -> Result<rustls::ServerConfig, CryptoError> {
+    let mut crypto = rustls::ServerConfig::builder_with_provider(ring_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| CryptoError::Tls(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(vec![tls.cert_der.clone()], tls.key_der.clone_key())
+        .map_err(|e| CryptoError::Tls(e.to_string()))?;
+    crypto.alpn_protocols = vec![b"kaze-link/1".to_vec()];
+    Ok(crypto)
+}
+
+/// Constrói configuração rustls TLS 1.3 cliente para transporte TCP/TLS.
+pub fn build_rustls_client_config_ephemeral() -> Result<rustls::ClientConfig, CryptoError> {
+    let mut crypto = rustls::ClientConfig::builder_with_provider(ring_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| CryptoError::Tls(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptEphemeralTls13))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"kaze-link/1".to_vec()];
+    Ok(crypto)
+}
+
 pub fn build_quinn_server_config(
     tls: &EphemeralTls,
 ) -> Result<quinn::ServerConfig, CryptoError> {

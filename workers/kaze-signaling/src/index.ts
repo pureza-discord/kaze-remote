@@ -37,7 +37,16 @@ interface PunchSignal {
   client_fingerprint: string;
   client_local_addrs: string[];
   client_public_addr: string | null;
+  relay_session_id: string;
   ts_ms: number;
+}
+
+interface RelayRoom {
+  host?: WebSocket;
+  client?: WebSocket;
+  forHost: Array<string | ArrayBuffer>;
+  forClient: Array<string | ArrayBuffer>;
+  createdAt: number;
 }
 
 interface FriendRequestRecord {
@@ -71,7 +80,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, service: "kaze-signaling", version: "1.0.1", now_ms: Date.now() });
+      return json({ ok: true, service: "kaze-signaling", version: "1.0.2", relay_wss: true, now_ms: Date.now() });
     }
     const id = env.SIGNALING_HUB.idFromName("global-hub-v1");
     const stub = env.SIGNALING_HUB.get(id);
@@ -84,6 +93,7 @@ export class SignalingHub {
   private hostsByPermId = new Map<string, HostRecord>();
   private presenceByPermId = new Map<string, PresenceRecord>();
   private punchesByPermId = new Map<string, PunchSignal[]>();
+  private relayRooms = new Map<string, RelayRoom>();
   private friendRequests: FriendRequestRecord[] = [];
   private rateMap = new Map<string, { count: number; resetAt: number }>();
 
@@ -129,17 +139,102 @@ export class SignalingHub {
     if (this.friendRequests.length > 500) {
       this.friendRequests = this.friendRequests.slice(-500);
     }
+    for (const [sid, room] of this.relayRooms.entries()) {
+      if (!room.host && !room.client && now - room.createdAt > 120_000) {
+        this.relayRooms.delete(sid);
+      }
+    }
+  }
+
+  private handleRelayWebSocket(request: Request, url: URL): Response {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return json({ ok: false, error: "expected_websocket" }, 426);
+    }
+    const sid = (url.searchParams.get("session") ?? "").trim().slice(0, 64);
+    const role = (url.searchParams.get("role") ?? "").trim().toLowerCase();
+    if (!sid || (role !== "host" && role !== "client")) {
+      return json({ ok: false, error: "invalid_relay_params" }, 400);
+    }
+
+    const pair = new WebSocketPair();
+    const clientSide = pair[0];
+    const serverSide = pair[1];
+    serverSide.accept();
+
+    let room = this.relayRooms.get(sid);
+    if (!room) {
+      room = { forHost: [], forClient: [], createdAt: Date.now() };
+      this.relayRooms.set(sid, room);
+    }
+
+    if (role === "host") {
+      try { room.host?.close(1000, "replaced"); } catch {}
+      room.host = serverSide;
+      for (const msg of room.forHost) {
+        try { serverSide.send(msg); } catch {}
+      }
+      room.forHost = [];
+    } else {
+      try { room.client?.close(1000, "replaced"); } catch {}
+      room.client = serverSide;
+      for (const msg of room.forClient) {
+        try { serverSide.send(msg); } catch {}
+      }
+      room.forClient = [];
+    }
+
+    const activeRoom = room;
+    serverSide.addEventListener("message", (ev: MessageEvent) => {
+      const payload = ev.data as string | ArrayBuffer;
+      if (role === "host") {
+        if (activeRoom.client && activeRoom.client.readyState === WebSocket.OPEN) {
+          try { activeRoom.client.send(payload); } catch {}
+        } else if (activeRoom.forClient.length < 32) {
+          activeRoom.forClient.push(payload);
+        }
+      } else {
+        if (activeRoom.host && activeRoom.host.readyState === WebSocket.OPEN) {
+          try { activeRoom.host.send(payload); } catch {}
+        } else if (activeRoom.forHost.length < 32) {
+          activeRoom.forHost.push(payload);
+        }
+      }
+    });
+
+    const cleanup = () => {
+      if (role === "host" && activeRoom.host === serverSide) {
+        activeRoom.host = undefined;
+        try { activeRoom.client?.close(1000, "host_closed"); } catch {}
+      } else if (role === "client" && activeRoom.client === serverSide) {
+        activeRoom.client = undefined;
+        try { activeRoom.host?.close(1000, "client_closed"); } catch {}
+      }
+      if (!activeRoom.host && !activeRoom.client) {
+        this.relayRooms.delete(sid);
+      }
+    };
+    serverSide.addEventListener("close", cleanup);
+    serverSide.addEventListener("error", cleanup);
+
+    return new Response(null, { status: 101, webSocket: clientSide });
   }
 
   async fetch(request: Request): Promise<Response> {
     this.purgeExpired();
-    const ip = request.headers.get("cf-connecting-ip") || "unknown";
-    if (!this.checkRate(ip)) {
-      return json({ ok: false, error: "rate_limited" }, 429);
-    }
-
     const url = new URL(request.url);
     const path = url.pathname;
+
+    if (request.method === "GET" && path === "/v1/relay") {
+      return this.handleRelayWebSocket(request, url);
+    }
+    if (request.method === "GET" && path === "/v1/echo") {
+      return json({ ok: true, ip: request.headers.get("cf-connecting-ip") || "unknown", now_ms: Date.now() });
+    }
+
+    const ip = request.headers.get("cf-connecting-ip") || "unknown";
+    if (!this.checkRate(ip, 240)) {
+      return json({ ok: false, error: "rate_limited" }, 429);
+    }
 
     if (request.method === "GET" && path === "/health") {
       return json({ ok: true, service: "kaze-signaling", now_ms: Date.now() });
@@ -242,24 +337,26 @@ export class SignalingHub {
         return json({ found: false, reason: "not_found" });
       }
 
-      // Enfileira sinal de UDP hole punching para o Host disparar de volta ao cliente
-      if (body.client_public_addr || (Array.isArray(body.client_local_addrs) && body.client_local_addrs.length > 0)) {
-        const list = this.punchesByPermId.get(rec.permanent_id) ?? [];
-        list.push({
-          client_name: String(body.client_name ?? "Kaze-Viewer").slice(0, 64),
-          client_fingerprint: String(body.client_fingerprint ?? "").slice(0, 128),
-          client_local_addrs: Array.isArray(body.client_local_addrs)
-            ? body.client_local_addrs.map(String).slice(0, 8)
-            : [],
-          client_public_addr: body.client_public_addr ? String(body.client_public_addr).slice(0, 64) : null,
-          ts_ms: Date.now(),
-        });
-        this.punchesByPermId.set(rec.permanent_id, list.slice(-8));
-      }
+      const relay_session_id = `rel-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+
+      // Enfileira sinal de UDP hole punching + sala WebSocket 443 de fallback para o Host
+      const list = this.punchesByPermId.get(rec.permanent_id) ?? [];
+      list.push({
+        client_name: String(body.client_name ?? "Kaze-Viewer").slice(0, 64),
+        client_fingerprint: String(body.client_fingerprint ?? "").slice(0, 128),
+        client_local_addrs: Array.isArray(body.client_local_addrs)
+          ? body.client_local_addrs.map(String).slice(0, 8)
+          : [],
+        client_public_addr: body.client_public_addr ? String(body.client_public_addr).slice(0, 64) : null,
+        relay_session_id,
+        ts_ms: Date.now(),
+      });
+      this.punchesByPermId.set(rec.permanent_id, list.slice(-8));
 
       return json({
         found: true,
         reason: "ok",
+        relay_session_id,
         host: {
           access_code: rec.access_code,
           permanent_id: rec.permanent_id,

@@ -5,11 +5,15 @@ edition.workspace = true
 
 [dependencies]
 bytes.workspace = true
+futures-util.workspace = true
 kaze-crypto = { path = "../kaze-crypto" }
 kaze-proto = { path = "../kaze-proto" }
 kaze-signaling = { path = "../kaze-signaling" }
 quinn.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true

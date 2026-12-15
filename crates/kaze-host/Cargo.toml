@@ -17,3 +17,4 @@ kaze-proto = { path = "../kaze-proto" }
 kaze-signaling = { path = "../kaze-signaling" }
 quinn.workspace = true
 tokio.workspace = true
+windows.workspace = true
