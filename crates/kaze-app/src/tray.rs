@@ -1,7 +1,9 @@
 //! Ícone real na Bandeja do Sistema do Windows (`Shell_NotifyIconW`) para o Kaze Link.
-//! Permite minimizar/fechar a janela mantendo o Host ativo na bandeja.
+//! Permite minimizar/fechar a janela mantendo o Host ativo na bandeja e remove o ícone
+//! imediatamente (`NIM_DELETE`) antes de encerrar o processo.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 
 use kaze_features::runtime_ipc::open_folder_in_explorer;
@@ -24,11 +26,29 @@ const CMD_OPEN: usize = 1001;
 const CMD_LOGS: usize = 1002;
 const CMD_EXIT: usize = 1003;
 
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
 struct TrayCtx {
     ui_url: String,
     logs_dir: PathBuf,
     on_open: Arc<dyn Fn(&str) + Send + Sync>,
     on_exit: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Remove o ícone da bandeja imediatamente (evita ícone fantasma após `exit(0)`).
+pub fn remove_tray_icon() {
+    let raw = TRAY_HWND.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(raw as _),
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
 }
 
 pub fn spawn_tray_thread(
@@ -49,7 +69,7 @@ pub fn spawn_tray_thread(
             let Ok(hinstance) = GetModuleHandleW(None) else {
                 return;
             };
-            let class_name = w!("KazeLinkTrayWindow");
+            let class_name = w!("KazeLinkTrayWindowV2");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(tray_wnd_proc),
                 hInstance: hinstance.into(),
@@ -75,6 +95,7 @@ pub fn spawn_tray_thread(
                 return;
             };
 
+            TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             let raw_ptr = Arc::into_raw(ctx) as isize;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
 
@@ -88,7 +109,7 @@ pub fn spawn_tray_thread(
                 hIcon: icon,
                 ..Default::default()
             };
-            let tip: Vec<u16> = "Kaze Link — Acesso Remoto E2EE\0".encode_utf16().collect();
+            let tip: Vec<u16> = "Kaze Link — Acesso Remoto Seguro\0".encode_utf16().collect();
             for (i, ch) in tip.iter().take(nid.szTip.len()).enumerate() {
                 nid.szTip[i] = *ch;
             }
@@ -99,7 +120,7 @@ pub fn spawn_tray_thread(
                 DispatchMessageW(&msg);
             }
 
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            remove_tray_icon();
         });
 }
 
@@ -148,6 +169,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     CMD_OPEN => (ctx.on_open)(&ctx.ui_url),
                     CMD_LOGS => open_folder_in_explorer(&ctx.logs_dir),
                     CMD_EXIT => {
+                        remove_tray_icon();
                         (ctx.on_exit)();
                         PostQuitMessage(0);
                         std::process::exit(0);
@@ -157,6 +179,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                remove_tray_icon();
                 PostQuitMessage(0);
                 return LRESULT(0);
             }

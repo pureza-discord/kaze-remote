@@ -38,15 +38,21 @@ use kaze_features::updater::{
     DEFAULT_JITTER_MAX_SECS,
 };
 use kaze_features::wol::send_wake_on_lan;
-use kaze_net::{probe_direct_quic, scan_lan_peers, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT};
-use kaze_signaling::{HttpResolveReq, HttpSignalingClient};
+use kaze_net::{
+    probe_cloudflare_wss_relay, probe_direct_quic, probe_direct_tcp_tls, scan_lan_peers,
+    DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DEFAULT_TCP_TLS_PORT,
+};
+use kaze_signaling::{
+    discover_lan_ipv4s, discover_public_addr_and_nat, HttpResolveReq, HttpSignalingClient,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
 static BUNDLED_DONATE_JSON: &[u8] = include_bytes!("../../../resources/donate/donate.json");
@@ -65,10 +71,20 @@ struct AppRuntime {
     user_data: PathBuf,
     bundled_donate: PathBuf,
     host_child: Option<Child>,
+    ui_url: String,
+    profile_dir: PathBuf,
     started_at: Instant,
     update_state: UpdateState,
     update_manifest_url: Option<String>,
     update_pubkey: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DiagCheckItem {
+    id: &'static str,
+    label: &'static str,
+    ok: bool,
+    detail: String,
 }
 
 #[derive(Serialize)]
@@ -258,6 +274,30 @@ async fn main() -> anyhow::Result<()> {
 
     let user_data = app_data_dir();
     let _ = std::fs::create_dir_all(&user_data);
+
+    // Instância única (ignorado em --headless usado por testes automatizados)
+    let _single_instance_mutex = if !headless {
+        unsafe {
+            let handle = CreateMutexW(None, false, w!("Local\\KazeLinkSingleInstanceMutex")).ok();
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let existing_url = std::fs::read_to_string(user_data.join("app-url.txt"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if let Some(target) = deep_link_target.as_deref() {
+                    let payload = serde_json::json!({ "target": target }).to_string();
+                    let _ = post_local_api(&existing_url, "/api/viewer/connect", &payload).await;
+                } else {
+                    let _ = post_local_api(&existing_url, "/api/window/focus", "{}").await;
+                }
+                return Ok(());
+            }
+            handle
+        }
+    } else {
+        None
+    };
+
     let id = DeviceIdentity::load_or_create(&user_data.join("identity.json"))
         .unwrap_or_else(|_| DeviceIdentity::generate());
     let fp = id.fingerprint();
@@ -275,6 +315,14 @@ async fn main() -> anyhow::Result<()> {
     let bundled_donate = ensure_bundled_donate(&user_data);
     append_log("kaze-app", "INFO", &format!("Iniciando Kaze Link v{} | permanent_id={perm_id}", env!("CARGO_PKG_VERSION")));
 
+    let profile_dir = user_data.join("ui-profile");
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let bound = listener.local_addr()?;
+    let url = format!("http://{bound}/");
+    if !headless {
+        let _ = std::fs::write(user_data.join("app-url.txt"), &url);
+    }
+
     let rt = Arc::new(Mutex::new(AppRuntime {
         device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Kaze-PC".into()),
         fingerprint: fp,
@@ -286,6 +334,8 @@ async fn main() -> anyhow::Result<()> {
         user_data: user_data.clone(),
         bundled_donate,
         host_child: None,
+        ui_url: url.clone(),
+        profile_dir: profile_dir.clone(),
         started_at: Instant::now(),
         update_state,
         update_manifest_url,
@@ -307,9 +357,6 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
-    let bound = listener.local_addr()?;
-    let url = format!("http://{bound}/");
     println!("KAZE_APP_URL={url}");
 
     if let Some(target) = deep_link_target {
@@ -320,7 +367,7 @@ async fn main() -> anyhow::Result<()> {
 
     if !headless {
         let rt_exit = rt.clone();
-        let profile_dir = user_data.join("ui-profile");
+        let ud_exit = user_data.clone();
         let profile_open = profile_dir.clone();
         tray::spawn_tray_thread(
             url.clone(),
@@ -331,7 +378,9 @@ async fn main() -> anyhow::Result<()> {
                     if let Some(mut c) = g.host_child.take() {
                         let _ = c.kill();
                     }
+                    maybe_launch_on_exit_update(&g);
                 }
+                cleanup_all_kaze_processes(&ud_exit);
             }),
         );
         launch_ui_window(&url, &profile_dir);
@@ -664,6 +713,199 @@ async fn handle_api(
                 ),
                 Err(e) => ("400 Bad Request", "text/plain", e.into_bytes()),
             }
+        }
+        ("POST", "/api/window/focus") => {
+            let u = g.ui_url.clone();
+            let pd = g.profile_dir.clone();
+            drop(g);
+            launch_ui_window(&u, &pd);
+            ("200 OK", "application/json", b"{\"ok\":true}".to_vec())
+        }
+        ("POST", "/api/app/quit") => {
+            if let Some(mut c) = g.host_child.take() {
+                let _ = c.kill();
+            }
+            maybe_launch_on_exit_update(&g);
+            let ud = g.user_data.clone();
+            drop(g);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                tray::remove_tray_icon();
+                cleanup_all_kaze_processes(&ud);
+                std::process::exit(0);
+            });
+            ("200 OK", "application/json", b"{\"quitting\":true}".to_vec())
+        }
+        ("POST", "/api/diagnose") => {
+            let sig_url = g.app_state.settings.signaling_url.clone();
+            let host_up = host_running;
+            let host_st = if host_up {
+                read_host_status(&g.user_data).unwrap_or_default()
+            } else {
+                HostStatusSnapshot::default()
+            };
+            drop(g);
+
+            let mut checks: Vec<DiagCheckItem> = Vec::new();
+
+            // 1) Sinalização Cloudflare HTTPS
+            let sig_for_h = sig_url.clone();
+            let health = tokio::task::spawn_blocking(move || HttpSignalingClient::new(&sig_for_h).health())
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            match health {
+                Ok(ms) => checks.push(DiagCheckItem {
+                    id: "signaling",
+                    label: "Sinalização Cloudflare (HTTPS)",
+                    ok: true,
+                    detail: format!("Online ({ms:.0} ms) em {sig_url}"),
+                }),
+                Err(e) => checks.push(DiagCheckItem {
+                    id: "signaling",
+                    label: "Sinalização Cloudflare (HTTPS)",
+                    ok: false,
+                    detail: format!("Inacessível: {e}"),
+                }),
+            }
+
+            // 2) Eco Relay WebSocket/HTTPS 443
+            match probe_cloudflare_wss_relay(&sig_url, Duration::from_secs(6)).await {
+                Ok(ms) => checks.push(DiagCheckItem {
+                    id: "relay_443",
+                    label: "Relay Cloudflare (WebSocket 443)",
+                    ok: true,
+                    detail: format!("Eco ponta-a-ponta OK ({ms:.0} ms) — atravessa CGNAT e firewall"),
+                }),
+                Err(e) => checks.push(DiagCheckItem {
+                    id: "relay_443",
+                    label: "Relay Cloudflare (WebSocket 443)",
+                    ok: false,
+                    detail: e,
+                }),
+            }
+
+            // 3) Host registrado
+            checks.push(DiagCheckItem {
+                id: "host_registered",
+                label: "Host ativo e registrado",
+                ok: host_up && host_st.signaling_ok,
+                detail: if !host_up {
+                    "Host pausado. Clique em 'Permitir acesso' para ativar.".into()
+                } else if host_st.signaling_ok {
+                    format!("Registrado ({}) · código {}", host_st.permanent_id, host_st.access_code)
+                } else {
+                    format!("Host ativo, mas sinalização falhou: {:?}", host_st.signaling_error)
+                },
+            });
+
+            // 4) Eco UDP/QUIC local (45891)
+            let udp_local = SocketAddr::from(([127, 0, 0, 1], DEFAULT_QUIC_PORT));
+            match probe_direct_quic(udp_local, Duration::from_secs(2)).await {
+                Ok(ms) => checks.push(DiagCheckItem {
+                    id: "udp_echo",
+                    label: "Porta UDP 45891 (QUIC) + Eco UDP",
+                    ok: true,
+                    detail: format!("Escutando em 0.0.0.0:45891 (eco {ms:.1} ms)"),
+                }),
+                Err(_) => checks.push(DiagCheckItem {
+                    id: "udp_echo",
+                    label: "Porta UDP 45891 (QUIC) + Eco UDP",
+                    ok: false,
+                    detail: if host_up {
+                        "Host ativo, mas não respondeu eco UDP local em 127.0.0.1:45891".into()
+                    } else {
+                        "Host pausado (porta 45891 só abre quando 'Permitir acesso' está ligado)".into()
+                    },
+                }),
+            }
+
+            // 5) Eco TCP/TLS local (45892)
+            let tcp_local = SocketAddr::from(([127, 0, 0, 1], DEFAULT_TCP_TLS_PORT));
+            match probe_direct_tcp_tls(tcp_local, Duration::from_secs(2)).await {
+                Ok(ms) => checks.push(DiagCheckItem {
+                    id: "tcp_echo",
+                    label: "Porta TCP 45892 (TLS 1.3) + Eco TCP",
+                    ok: true,
+                    detail: format!("Escutando em 0.0.0.0:45892 (eco {ms:.1} ms)"),
+                }),
+                Err(_) => checks.push(DiagCheckItem {
+                    id: "tcp_echo",
+                    label: "Porta TCP 45892 (TLS 1.3) + Eco TCP",
+                    ok: false,
+                    detail: if host_up {
+                        "Host ativo, mas TCP/TLS 45892 não respondeu localmente".into()
+                    } else {
+                        "Host pausado (porta 45892 só abre quando 'Permitir acesso' está ligado)".into()
+                    },
+                }),
+            }
+
+            // 6) Firewall do Windows
+            let fw_ok = tokio::task::spawn_blocking(|| check_firewall_rule_for_host(DEFAULT_QUIC_PORT))
+                .await
+                .unwrap_or(false);
+            checks.push(DiagCheckItem {
+                id: "firewall",
+                label: "Regra de Firewall do Windows",
+                ok: fw_ok,
+                detail: if fw_ok {
+                    "Regra de entrada do Kaze Link configurada".into()
+                } else {
+                    "Sem regra explícita (use o botão 'Liberar Firewall' ou o Relay 443 funciona mesmo assim)".into()
+                },
+            });
+
+            // 7) Tipo de NAT (STUN) e IPs
+            let nat_info = tokio::task::spawn_blocking(|| {
+                let lans = discover_lan_ipv4s();
+                let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok();
+                let nat = sock.map(|s| discover_public_addr_and_nat(&s, Duration::from_millis(1200)));
+                (lans, nat)
+            })
+            .await
+            .ok();
+            if let Some((lans, Some(nat))) = nat_info {
+                let is_cgnat = nat.nat_type.to_ascii_lowercase().contains("simetrico")
+                    || nat.nat_type.to_ascii_lowercase().contains("cgnat");
+                let pub_s = nat.public_addr.map(|a| a.to_string()).unwrap_or_else(|| "não detectado".into());
+                let lan_s = lans.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                checks.push(DiagCheckItem {
+                    id: "nat",
+                    label: "Tipo de NAT e Endereços",
+                    ok: true,
+                    detail: format!(
+                        "NAT: {} · LAN: [{}] · Público: {} {}",
+                        nat.nat_type,
+                        lan_s,
+                        pub_s,
+                        if is_cgnat {
+                            "(CGNAT detectado: o Kaze Link usará o Relay Cloudflare 443 automaticamente!)"
+                        } else {
+                            "(P2P direto disponível)"
+                        }
+                    ),
+                });
+            }
+
+            let all_critical_ok = checks
+                .iter()
+                .filter(|c| c.id == "signaling" || c.id == "relay_443")
+                .all(|c| c.ok);
+            let summary = if all_critical_ok {
+                "Conexão pronta! Sinalização e Relay seguro (porta 443) estão operacionais."
+            } else {
+                "Algum teste falhou — verifique sua internet ou os detalhes abaixo."
+            };
+            (
+                "200 OK",
+                "application/json",
+                serde_json::to_vec(&serde_json::json!({
+                    "ok": all_critical_ok,
+                    "summary": summary,
+                    "checks": checks,
+                }))
+                .unwrap(),
+            )
         }
         ("POST", "/api/logs/open") => {
             open_folder_in_explorer(&logs_dir());
@@ -1195,6 +1437,82 @@ async fn run_update_check_locked(rt: &Arc<Mutex<AppRuntime>>) {
 
 #[allow(dead_code)]
 fn _unused_dur(_: Duration) {}
+
+async fn post_local_api(base_url: &str, path: &str, json_body: &str) -> Result<(), ()> {
+    let stripped = base_url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let addr: SocketAddr = stripped.parse().map_err(|_| ())?;
+    let mut s = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+        json_body.len()
+    );
+    let _ = s.write_all(req.as_bytes()).await;
+    Ok(())
+}
+
+fn maybe_launch_on_exit_update(g: &AppRuntime) {
+    if !g.update_state.apply_on_exit || !g.update_state.verified {
+        return;
+    }
+    let Some(setup_str) = g.update_state.downloaded_setup_path.as_deref() else {
+        return;
+    };
+    let Some(manifest) = g.update_state.available.as_ref() else {
+        return;
+    };
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let helper_manifest = g.user_data.join("updates").join("pending-manifest.json");
+    let _ = std::fs::write(&helper_manifest, serde_json::to_vec(manifest).unwrap_or_default());
+    let helper_exe = std::env::temp_dir().join("kaze-updater-helper.exe");
+    let self_exe = std::env::current_exe().unwrap_or_else(|_| install_dir.join("kaze-app.exe"));
+    if std::fs::copy(&self_exe, &helper_exe).is_ok() {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new(&helper_exe)
+            .arg("--apply-helper")
+            .arg(setup_str)
+            .arg(&helper_manifest)
+            .arg(&install_dir)
+            .arg(&g.user_data)
+            .arg(g.update_pubkey.as_deref().unwrap_or_default())
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+/// Encerra TODOS os processos auxiliares do Kaze Link (`kaze-host`, `kaze-viewer` e janela UI Edge isolada).
+fn cleanup_all_kaze_processes(user_data: &PathBuf) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::fs::remove_file(user_data.join("app-url.txt"));
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "kaze-host.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "kaze-viewer.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    // Encerra apenas as janelas do Edge abertas com o perfil isolado do Kaze Link (nunca o Edge pessoal do usuário)
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*KazeLink*ui-profile*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
 
 /// Proteção contra DNS Rebinding e CSRF na API HTTP local do `kaze-app`.
 pub fn is_allowed_local_request(
