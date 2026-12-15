@@ -17,6 +17,7 @@ members = [
   "crates/kaze-mobile-ffi",
   "crates/kaze-sign",
   "crates/kaze-updater",
+  "crates/kaze-spike-webrtc",
 ]
 
 [workspace.package]

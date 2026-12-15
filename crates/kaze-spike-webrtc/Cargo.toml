@@ -1,0 +1,16 @@
+[package]
+name = "kaze-spike-webrtc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+kaze-capture = { path = "../kaze-capture" }
+kaze-codec = { path = "../kaze-codec" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+webrtc = "0.12"
+windows.workspace = true
