@@ -4,6 +4,18 @@ Todas as entregas notáveis deste projeto serão registradas aqui, etapa por eta
 
 ---
 
+## [1.0.5] - 2026-12-15
+
+### Corrigido (Eliminação da Tela Piscando Preto + Mouse/Relay Responsivo)
+- **Zero tela piscando preto (`kaze-viewer`):** implementado **Double Buffering GDI offscreen** (`CreateCompatibleDC` + `CreateCompatibleBitmap` + `BitBlt` atômico) e interceptação de `WM_ERASEBKGND` (retornando `1`), fonte em cache e `Arc` lock-free para o framebuffer (sem bloquear o decoder durante `StretchDIBits`).
+- **Barra flutuante sem pulo de imagem:** a barra superior auto-oculta não desloca mais o vídeo nem as coordenadas de mouse ao aparecer/sumir; clicar no banner do Relay abre a barra na hora.
+- **Mouse e cliques sem travamento (`kaze-viewer`, `kaze-net`, `kaze-host`):**
+  - Coalescência/throttling de `WM_MOUSEMOVE` (60 Hz em LAN/P2P, 30 Hz em Relay) com envio imediato da coordenada exata antes de cada clique, evitando congestionar o túnel WebSocket com centenas de eventos/s.
+  - Loop da janela do Viewer migrado de `PeekMessageW + sleep(4ms)` para `GetMessageW + SetTimer(250ms)` (resposta instantânea e 0% CPU em espera).
+  - Backpressure inteligente no `kaze-host` (`SessionSender::is_video_busy()`, fila Relay = 1, IDR limitado a 450 ms): impede tempestades de keyframes IDR sob latência alta e mantém vídeo estável e controle livre mesmo via Relay 443.
+
+---
+
 ## [1.0.4] - 2026-12-15
 
 ### Corrigido (Segurança Crítica de Entrada Local, Processos Zumbi, Updater Separado e Menus)

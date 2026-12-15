@@ -1135,7 +1135,7 @@ async fn handle_session(
         cur_target.max_height
     };
     let init_bps = if path.is_relay() {
-        1_500_000
+        1_100_000
     } else if is_lan {
         12_000_000
     } else {
@@ -1155,6 +1155,7 @@ async fn handle_session(
     let enc_kf = keyframe_req.clone();
     let enc_params_t = enc_params.clone();
     let enc_us_t = last_enc_us.clone();
+    let enc_sender_busy = link.sender.clone();
     // Em Relay 443 e Internet usamos H.264; na LAN também H.264 HW (55+ FPS estáveis e baixa banda)
     let codec_pref = if path.is_relay() && matches!(cfg.codec_pref, CodecPreference::Auto) {
         CodecPreference::H264
@@ -1167,11 +1168,19 @@ async fn handle_session(
             let mut encoder = HybridVideoEncoder::new(codec_pref, init_bps);
             let mut logged_backend = false;
             let mut awaiting_idr = false;
+            let mut last_idr_req = Instant::now() - Duration::from_secs(5);
             while enc_running.load(Ordering::Relaxed) {
+                // Backpressure inteligente: se o transporte (ex.: Relay 443) ainda está enviando o frame anterior,
+                // NÃO codificamos um P-frame condenado ao descarte — evitamos tempestade de IDR e mantemos mouse/teclado livres!
+                if enc_sender_busy.is_video_busy() || tx_enc.capacity() == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
                 let (mh, tfps, quant, bps) = *enc_params_t.lock().unwrap();
                 encoder.set_bitrate_bps(bps);
-                if enc_kf.swap(false, Ordering::Relaxed) {
+                if enc_kf.swap(false, Ordering::Relaxed) && last_idr_req.elapsed() >= Duration::from_millis(450) {
                     encoder.request_keyframe();
+                    last_idr_req = Instant::now();
                 }
                 if let Some(frame) = enc_mailbox.take_latest() {
                     let t0 = Instant::now();
@@ -1195,18 +1204,24 @@ async fn handle_session(
                         enc_us_t.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                         if awaiting_idr {
                             if !enc.keyframe {
-                                encoder.request_keyframe();
+                                if last_idr_req.elapsed() >= Duration::from_millis(450) {
+                                    encoder.request_keyframe();
+                                    last_idr_req = Instant::now();
+                                }
                                 continue;
                             }
                             awaiting_idr = false;
                         }
                         if tx_enc.try_send(enc).is_err() {
                             awaiting_idr = true;
-                            encoder.request_keyframe();
+                            if last_idr_req.elapsed() >= Duration::from_millis(450) {
+                                encoder.request_keyframe();
+                                last_idr_req = Instant::now();
+                            }
                         }
                     }
                 } else {
-                    std::thread::sleep(Duration::from_millis(1));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
         })?;
@@ -1234,7 +1249,7 @@ async fn handle_session(
                     encode_ms: enc_ms,
                 });
                 let max_cap = if path.is_relay() {
-                    1_800_000
+                    1_200_000
                 } else if is_lan {
                     16_000_000
                 } else {
@@ -1261,7 +1276,7 @@ async fn handle_session(
                     cur_target.max_height
                 };
                 let tfps = if path.is_relay() && !user_explicit_preset.load(Ordering::Relaxed) {
-                    cur_target.target_fps.min(30)
+                    cur_target.target_fps.min(24)
                 } else {
                     cur_target.target_fps
                 };

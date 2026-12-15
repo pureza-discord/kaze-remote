@@ -179,6 +179,11 @@ impl SessionSender {
         self.video_tx.try_send(vf).is_ok()
     }
 
+    /// Indica se o canal de vídeo já está ocupado enviando um frame (evita codificar frames fadados ao descarte).
+    pub fn is_video_busy(&self) -> bool {
+        self.closed.load(Ordering::Relaxed) || self.video_tx.capacity() == 0
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
@@ -510,7 +515,8 @@ impl SessionLink {
 
         let (mut ws_wr, mut ws_rd) = ws_stream.split();
         let (high_tx, mut high_rx) = mpsc::unbounded_channel::<WireMessage>();
-        let (video_tx, mut video_rx) = mpsc::channel::<ReceivedVideoFrame>(2);
+        // Capacidade 1 no Relay: garante zero fila/bufferbloat para que mouse/teclado nunca fiquem presos atrás de vídeo
+        let (video_tx, mut video_rx) = mpsc::channel::<ReceivedVideoFrame>(1);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let (input_tx, input_rx) = mpsc::unbounded_channel::<InputDatagram>();
         let (ack_tx, ack_rx) = mpsc::unbounded_channel::<InputAck>();

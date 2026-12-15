@@ -32,10 +32,11 @@ use kaze_signaling::{
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode,
-    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HALFTONE,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
+    InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode,
+    SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HALFTONE, HBITMAP, HDC, HGDIOBJ,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -47,21 +48,81 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetClientRect, GetWindowLongW, GetWindowRect, LoadCursorW, LoadIconW,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    GetClientRect, GetMessageW, GetWindowLongW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, GWLP_USERDATA, HWND_TOP, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, MF_CHECKED, MF_STRING, MSG, PM_REMOVE, SWP_FRAMECHANGED,
-    SWP_NOOWNERZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
-    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    ICON_SMALL, IDC_ARROW, MF_CHECKED, MF_STRING, MSG, SWP_FRAMECHANGED, SWP_NOOWNERZORDER,
+    SW_SHOW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 const TOOLBAR_H: i32 = 42;
 const RELAY_BANNER_H: i32 = 26;
 const TOOLBAR_HIDE_AFTER: Duration = Duration::from_secs(4);
+const TIMER_UI_TICK: usize = 1;
+
+/// Offscreen GDI BackBuffer (Double Buffering real — elimina 100% do pisca-pisca preto!).
+/// Acessado exclusivamente na thread de UI do Win32 (`wnd_proc`).
+#[derive(Default)]
+struct GdiBackBuffer {
+    hdc_raw: isize,
+    hbmp_raw: isize,
+    old_bmp_raw: isize,
+    font_raw: isize,
+    w: i32,
+    h: i32,
+}
+
+impl GdiBackBuffer {
+    unsafe fn ensure(&mut self, screen_dc: HDC, w: i32, h: i32) -> (HDC, HGDIOBJ) {
+        if self.font_raw == 0 {
+            let f = CreateFontW(-14, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"));
+            self.font_raw = f.0 as isize;
+        }
+        if self.hdc_raw == 0 || self.w != w || self.h != h {
+            self.destroy_surface();
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            let old = SelectObject(mem_dc, bmp);
+            self.hdc_raw = mem_dc.0 as isize;
+            self.hbmp_raw = bmp.0 as isize;
+            self.old_bmp_raw = old.0 as isize;
+            self.w = w;
+            self.h = h;
+        }
+        (HDC(self.hdc_raw as _), HGDIOBJ(self.font_raw as _))
+    }
+
+    unsafe fn destroy_surface(&mut self) {
+        if self.hdc_raw != 0 {
+            let mem_dc = HDC(self.hdc_raw as _);
+            if self.old_bmp_raw != 0 {
+                SelectObject(mem_dc, HGDIOBJ(self.old_bmp_raw as _));
+            }
+            if self.hbmp_raw != 0 {
+                let _ = DeleteObject(HBITMAP(self.hbmp_raw as _));
+            }
+            let _ = DeleteDC(mem_dc);
+            self.hdc_raw = 0;
+            self.hbmp_raw = 0;
+            self.old_bmp_raw = 0;
+            self.w = 0;
+            self.h = 0;
+        }
+    }
+
+    unsafe fn destroy_all(&mut self) {
+        self.destroy_surface();
+        if self.font_raw != 0 {
+            let _ = DeleteObject(HGDIOBJ(self.font_raw as _));
+            self.font_raw = 0;
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScaleMode {
@@ -115,7 +176,9 @@ struct ViewerShared {
     running: AtomicBool,
     epoch: Instant,
     seq: AtomicU64,
-    framebuffer: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    framebuffer: Mutex<Option<Arc<(u32, u32, Vec<u8>)>>>,
+    backbuffer: Mutex<GdiBackBuffer>,
+    last_mouse_send: Mutex<Instant>,
     viewport: Mutex<VideoViewport>,
     scale_mode: Mutex<ScaleMode>,
     scroll_x: AtomicI32,
@@ -168,6 +231,22 @@ impl ViewerShared {
                 event,
             });
         }
+    }
+
+    /// Envia movimento de mouse com coalescência (60 Hz na LAN/P2P, 30 Hz no Relay) para evitar fila/travamento.
+    fn send_mouse_move_throttled(&self, x_norm: u16, y_norm: u16, is_relay: bool) {
+        let min_iv = if is_relay {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(16)
+        };
+        let mut last = self.last_mouse_send.lock().unwrap();
+        if last.elapsed() < min_iv {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+        self.send_input(InputEvent::MouseMoveAbs { x_norm, y_norm });
     }
 
     fn send_control(&self, msg: ControlMessage) {
@@ -433,7 +512,10 @@ fn main() -> anyhow::Result<()> {
     append_log(
         "kaze-viewer",
         "INFO",
-        &format!("Abrindo Viewer v1.0.3 | target='{clean_target}' | signal='{signal_url}' | force_direct={force_direct}"),
+        &format!(
+            "Abrindo Viewer v{} | target='{clean_target}' | signal='{signal_url}' | force_direct={force_direct}",
+            env!("CARGO_PKG_VERSION")
+        ),
     );
 
     let shared = Arc::new(ViewerShared {
@@ -451,6 +533,8 @@ fn main() -> anyhow::Result<()> {
         epoch: Instant::now(),
         seq: AtomicU64::new(0),
         framebuffer: Mutex::new(None),
+        backbuffer: Mutex::new(GdiBackBuffer::default()),
+        last_mouse_send: Mutex::new(Instant::now() - Duration::from_secs(1)),
         viewport: Mutex::new(VideoViewport::default()),
         scale_mode: Mutex::new(ScaleMode::Fit),
         scroll_x: AtomicI32::new(0),
@@ -519,58 +603,14 @@ fn main() -> anyhow::Result<()> {
         })?;
 
     unsafe {
+        let _ = SetTimer(hwnd, TIMER_UI_TICK, 250, None);
         let mut msg = MSG::default();
-        let mut tick = Instant::now();
-        while shared.running.load(Ordering::Relaxed) {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                    shared.running.store(false, Ordering::SeqCst);
-                    break;
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if tick.elapsed() >= Duration::from_millis(400) {
-                let phase = shared.phase.lock().unwrap().clone();
-                if matches!(phase, UiPhase::Connected { .. }) {
-                    let last = *shared.toolbar_last_hover.lock().unwrap();
-                    if last.elapsed() >= TOOLBAR_HIDE_AFTER
-                        && shared.toolbar_visible.swap(false, Ordering::Relaxed)
-                    {
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                }
-                let title_str = match phase {
-                    UiPhase::Connecting { .. } => {
-                        format!("Kaze Link — Conectando em {}...", shared.target_raw)
-                    }
-                    UiPhase::Error { .. } => "Kaze Link — Não foi possível conectar".to_string(),
-                    UiPhase::Connected { path } => {
-                        let fps = shared.fps.load(Ordering::Relaxed);
-                        let rtt_ms = shared.last_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
-                        let kbps = shared.bitrate_kbps.load(Ordering::Relaxed);
-                        let mbps = kbps as f64 / 1000.0;
-                        let codec = shared.codec_label.lock().unwrap().clone();
-                        let rname = shared.remote_name.lock().unwrap().clone();
-                        let (_, _, route_lbl) = route_colors_bgr(path);
-                        let st_txt = match *shared.control_state.lock().unwrap() {
-                            ControlOwnerState::RemoteActive => "Você no controle".to_string(),
-                            ControlOwnerState::OwnerPriority { remaining_ms } => {
-                                format!("Dono assumiu ({:.1}s)", remaining_ms as f64 / 1000.0)
-                            }
-                            ControlOwnerState::ViewOnly => "Somente visualização".to_string(),
-                        };
-                        format!(
-                            "Kaze Link · {rname} | {route_lbl} | {fps} FPS | {rtt_ms:.0} ms | {mbps:.1} Mbps | {codec} | {st_txt}"
-                        )
-                    }
-                };
-                let title_w: Vec<u16> = title_str.encode_utf16().chain(std::iter::once(0)).collect();
-                let _ = SetWindowTextW(hwnd, PCWSTR(title_w.as_ptr()));
-                tick = Instant::now();
-            }
-            std::thread::sleep(Duration::from_millis(4));
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
+        shared.running.store(false, Ordering::SeqCst);
+        let _ = KillTimer(hwnd, TIMER_UI_TICK);
     }
 
     if let Some(tx) = shared.sender.lock().unwrap().take() {
@@ -1313,7 +1353,7 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
                 match decoder.decode(vf.codec, vf.width as u32, vf.height as u32, &vf.payload) {
                     Ok(Some(pixels)) => {
                         *sh_dec.framebuffer.lock().unwrap() =
-                            Some((vf.width as u32, vf.height as u32, pixels.to_vec()));
+                            Some(Arc::new((vf.width as u32, vf.height as u32, pixels.to_vec())));
                         frame_counter += 1;
                         unsafe {
                             let _ = InvalidateRect(HWND(hwnd_raw as _), None, false);
@@ -1481,22 +1521,72 @@ unsafe extern "system" fn wnd_proc(
     if !ptr.is_null() {
         let shared = &*ptr;
         match msg {
+            WM_ERASEBKGND => {
+                // Double buffering real no WM_PAINT: nunca deixa o Windows apagar o fundo para preto/branco!
+                return LRESULT(1);
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_UI_TICK {
+                    if !shared.running.load(Ordering::Relaxed) {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        return LRESULT(0);
+                    }
+                    let phase = shared.phase.lock().unwrap().clone();
+                    if matches!(phase, UiPhase::Connected { .. }) {
+                        let last = *shared.toolbar_last_hover.lock().unwrap();
+                        if last.elapsed() >= TOOLBAR_HIDE_AFTER
+                            && shared.toolbar_visible.swap(false, Ordering::Relaxed)
+                        {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                    let title_str = match phase {
+                        UiPhase::Connecting { .. } => {
+                            format!("Kaze Link — Conectando em {}...", shared.target_raw)
+                        }
+                        UiPhase::Error { .. } => "Kaze Link — Não foi possível conectar".to_string(),
+                        UiPhase::Connected { path } => {
+                            let fps = shared.fps.load(Ordering::Relaxed);
+                            let rtt_ms = shared.last_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
+                            let kbps = shared.bitrate_kbps.load(Ordering::Relaxed);
+                            let mbps = kbps as f64 / 1000.0;
+                            let codec = shared.codec_label.lock().unwrap().clone();
+                            let rname = shared.remote_name.lock().unwrap().clone();
+                            let (_, _, route_lbl) = route_colors_bgr(path);
+                            let st_txt = match *shared.control_state.lock().unwrap() {
+                                ControlOwnerState::RemoteActive => "Você no controle".to_string(),
+                                ControlOwnerState::OwnerPriority { remaining_ms } => {
+                                    format!("Dono assumiu ({:.1}s)", remaining_ms as f64 / 1000.0)
+                                }
+                                ControlOwnerState::ViewOnly => "Somente visualização".to_string(),
+                            };
+                            format!(
+                                "Kaze Link · {rname} | {route_lbl} | {fps} FPS | {rtt_ms:.0} ms | {mbps:.1} Mbps | {codec} | {st_txt}"
+                            )
+                        }
+                    };
+                    let title_w: Vec<u16> = title_str.encode_utf16().chain(std::iter::once(0)).collect();
+                    let _ = SetWindowTextW(hwnd, PCWSTR(title_w.as_ptr()));
+                }
+                return LRESULT(0);
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
+                let screen_dc = BeginPaint(hwnd, &mut ps);
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 let win_w = (rc.right - rc.left).max(1);
                 let win_h = (rc.bottom - rc.top).max(1);
+
+                // Desenha TUDO no BackBuffer offscreen (mem_dc) e transfere atomicamente com BitBlt -> ZERO pisca-pisca!
+                let mut bb = shared.backbuffer.lock().unwrap();
+                let (hdc, font) = bb.ensure(screen_dc, win_w, win_h);
 
                 let bg_brush = CreateSolidBrush(COLORREF(0x0010_0B08));
                 FillRect(hdc, &rc, bg_brush);
                 let _ = DeleteObject(bg_brush);
 
                 SetBkMode(hdc, TRANSPARENT);
-                let font = CreateFontW(
-                    -14, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"),
-                );
                 let old_font = SelectObject(hdc, font);
 
                 let phase = shared.phase.lock().unwrap().clone();
@@ -1618,18 +1708,18 @@ unsafe extern "system" fn wnd_proc(
                     }
                     UiPhase::Connected { path } => {
                         let show_bar = shared.is_toolbar_shown();
-                        let bar_h = if show_bar { TOOLBAR_H } else { 0 };
                         let relay_h = if path.is_relay() { RELAY_BANNER_H } else { 0 };
-                        let top_off = bar_h + relay_h;
+                        // Vídeo fica ancorado no topo (logo abaixo do banner de Relay se houver) — barra flutuante NUNCA dá pulo na tela!
+                        let top_off = relay_h;
                         let vid_area_h = (win_h - top_off).max(1);
 
                         // Aviso claro quando operando via Relay Cloudflare (perfil econômico) + motivo exato da falha LAN
                         if path.is_relay() {
                             let r_warn = RECT {
                                 left: 0,
-                                top: bar_h,
+                                top: 0,
                                 right: win_w,
-                                bottom: bar_h + RELAY_BANNER_H,
+                                bottom: RELAY_BANNER_H,
                             };
                             let wbr = CreateSolidBrush(COLORREF(0x0012_263A));
                             FillRect(hdc, &r_warn, wbr);
@@ -1637,18 +1727,19 @@ unsafe extern "system" fn wnd_proc(
                             SetTextColor(hdc, COLORREF(0x0066_C4F2));
                             let why = shared.last_direct_fail_reason.lock().unwrap().clone();
                             let msg_txt = if why.is_empty() {
-                                "Relay Cloudflare 443 (qualidade reduzida 720p30) — clique 'Tentar Direta' na barra".to_string()
+                                "Relay Cloudflare 443 (720p) — passe o mouse no topo e clique 'Tentar Direta'".to_string()
                             } else {
-                                format!("Relay 443 (720p30) · Motivo LAN: {why} · Clique 'Tentar Direta'")
+                                format!("Relay 443 (720p) · Motivo LAN: {why} · Passe o mouse no topo p/ barra")
                             };
                             let mut wr = r_warn;
                             let mut wt: Vec<u16> = msg_txt.encode_utf16().collect();
                             DrawTextW(hdc, &mut wt, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                         }
 
-                        // Frame remoto com HALFTONE + letterbox mantendo proporção (ou 1:1 com rolagem)
-                        let fb = shared.framebuffer.lock().unwrap();
-                        if let Some((w, h, ref pixels)) = *fb {
+                        // Clona Arc em nanossegundos e solta o mutex ANTES do StretchDIBits (zero travamento com decoder!)
+                        let frame_arc = shared.framebuffer.lock().unwrap().clone();
+                        if let Some(frame_ref) = frame_arc {
+                            let (w, h, ref pixels) = *frame_ref;
                             let mode = *shared.scale_mode.lock().unwrap();
                             let sx = shared.scroll_x.load(Ordering::Relaxed);
                             let sy = shared.scroll_y.load(Ordering::Relaxed);
@@ -1677,10 +1768,8 @@ unsafe extern "system" fn wnd_proc(
                                 },
                                 ..Default::default()
                             };
-                            // Filtro HALFTONE de alta qualidade para texto nítido sem serrilhado!
                             let _ = SetStretchBltMode(hdc, HALFTONE);
                             let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                            // Para StretchDIBits com biHeight negativo (top-down), ySrc é medido a partir do fundo do DIB
                             let dib_src_y = (h as i32 - (vp.src_y + vp.src_h)).max(0);
                             StretchDIBits(
                                 hdc,
@@ -1709,11 +1798,12 @@ unsafe extern "system" fn wnd_proc(
                                     " {r_lbl} · {rvd} · {rtt:.0} ms · {mbps:.1} Mbps · {codec} "
                                 );
                                 let hud_w = (hud_text.len() as i32 * 7 + 22).min(win_w - 24);
+                                let hud_top = if show_bar { TOOLBAR_H + 8 } else { top_off + 8 };
                                 let hud_r = RECT {
                                     left: 12,
-                                    top: top_off + 10,
+                                    top: hud_top,
                                     right: 12 + hud_w,
-                                    bottom: top_off + 36,
+                                    bottom: hud_top + 26,
                                 };
                                 let hud_br = CreateSolidBrush(COLORREF(r_bg));
                                 FillRect(hdc, &hud_r, hud_br);
@@ -1737,7 +1827,6 @@ unsafe extern "system" fn wnd_proc(
                                     .collect();
                             DrawTextW(hdc, &mut t, &mut mr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                         }
-                        drop(fb);
 
                         // Barra superior auto-oculta
                         if show_bar {
@@ -1805,21 +1894,28 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 SelectObject(hdc, old_font);
-                let _ = DeleteObject(font);
+                // Copia o quadro composto completo atomicamente para a tela -> ZERO flicker preto!
+                let _ = BitBlt(screen_dc, 0, 0, win_w, win_h, hdc, 0, 0, SRCCOPY);
+                drop(bb);
                 let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if matches!(*shared.phase.lock().unwrap(), UiPhase::Connected { .. }) {
-                    if y < 14 || (shared.is_toolbar_shown() && y < TOOLBAR_H) {
+                let connected_path = match *shared.phase.lock().unwrap() {
+                    UiPhase::Connected { path } => Some(path),
+                    _ => None,
+                };
+                if let Some(path) = connected_path {
+                    if y < 10 || (shared.is_toolbar_shown() && y < TOOLBAR_H) {
                         shared.touch_toolbar(hwnd);
                     }
+                    let over_toolbar = shared.is_toolbar_shown() && y < TOOLBAR_H;
                     let vp = *shared.viewport.lock().unwrap();
-                    if y >= vp.dst_y {
+                    if !over_toolbar && y >= vp.dst_y {
                         if let Some((xn, yn)) = map_mouse_to_host(x, y, vp) {
-                            shared.send_input(InputEvent::MouseMoveAbs { x_norm: xn, y_norm: yn });
+                            shared.send_mouse_move_throttled(xn, yn, path.is_relay());
                         }
                     }
                 }
@@ -2012,6 +2108,9 @@ unsafe extern "system" fn wnd_proc(
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
+                    UiPhase::Connected { path } if !shared.is_toolbar_shown() && path.is_relay() && y < RELAY_BANNER_H => {
+                        shared.touch_toolbar(hwnd);
+                    }
                     UiPhase::Connected { .. } => {
                         let vp = *shared.viewport.lock().unwrap();
                         if let Some((xn, yn)) = map_mouse_to_host(x, y, vp) {
@@ -2023,25 +2122,50 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
-                if matches!(*shared.phase.lock().unwrap(), UiPhase::Connected { .. }) {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let over_toolbar = shared.is_toolbar_shown() && y < TOOLBAR_H;
+                if !over_toolbar && matches!(*shared.phase.lock().unwrap(), UiPhase::Connected { .. }) {
+                    let vp = *shared.viewport.lock().unwrap();
+                    if let Some((xn, yn)) = map_mouse_to_host(x, y, vp) {
+                        shared.send_input(InputEvent::MouseMoveAbs { x_norm: xn, y_norm: yn });
+                    }
                     shared.send_input(InputEvent::MouseButton { button: MouseBtn::Left, down: false });
                 }
                 return LRESULT(0);
             }
             WM_RBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 if matches!(*shared.phase.lock().unwrap(), UiPhase::Connected { .. }) {
+                    let vp = *shared.viewport.lock().unwrap();
+                    if let Some((xn, yn)) = map_mouse_to_host(x, y, vp) {
+                        shared.send_input(InputEvent::MouseMoveAbs { x_norm: xn, y_norm: yn });
+                    }
                     shared.send_input(InputEvent::MouseButton { button: MouseBtn::Right, down: true });
                 }
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 if matches!(*shared.phase.lock().unwrap(), UiPhase::Connected { .. }) {
+                    let vp = *shared.viewport.lock().unwrap();
+                    if let Some((xn, yn)) = map_mouse_to_host(x, y, vp) {
+                        shared.send_input(InputEvent::MouseMoveAbs { x_norm: xn, y_norm: yn });
+                    }
                     shared.send_input(InputEvent::MouseButton { button: MouseBtn::Right, down: false });
                 }
                 return LRESULT(0);
             }
             WM_MBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 if matches!(*shared.phase.lock().unwrap(), UiPhase::Connected { .. }) {
+                    let vp = *shared.viewport.lock().unwrap();
+                    if let Some((xn, yn)) = map_mouse_to_host(x, y, vp) {
+                        shared.send_input(InputEvent::MouseMoveAbs { x_norm: xn, y_norm: yn });
+                    }
                     shared.send_input(InputEvent::MouseButton { button: MouseBtn::Middle, down: true });
                 }
                 return LRESULT(0);
@@ -2102,6 +2226,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                shared.backbuffer.lock().unwrap().destroy_all();
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
