@@ -4,6 +4,26 @@ Todas as entregas notáveis deste projeto serão registradas aqui, etapa por eta
 
 ---
 
+## [1.0.2] - 2026-12-15
+
+### Corrigido & Melhorado (Fases 0, 1, 2 e 3 — Caminho Principal + Relay 443 + UI Limpa)
+- **Fase 0 — Git & Repositório Oficial:**
+  - Código publicado em `https://github.com/pureza-discord/kaze-remote` com `.gitignore` rigoroso (zero chaves privadas, tokens ou binários) e licença **CC BY-NC-ND 4.0 + Termos Kaze Link (Copyright 2026 taki — uso gratuito, proibida venda/comercialização por terceiros)**.
+- **Fase 1 — Auto-Update + Cloudflare Worker:**
+  - `updater.rs`, `package-windows.ps1`, `release.ps1` e `.github/workflows/release.yml` apontados para `pureza-discord/kaze-remote`.
+  - Adicionado `scripts/deploy-worker.ps1` para publicar o Worker Cloudflare (`https://kaze-signaling.filipaocav.workers.dev`) com suporte a **Relay WebSocket/HTTPS 443** (`/v1/relay`, Durable Objects) e `/v1/echo`.
+- **Fase 2 — Caminho Principal com Fallback Automático:**
+  - **Transporte multi-caminho (`crates/kaze-net/src/transport.rs`):** corrida automática entre `(1)` LAN Direta UDP/QUIC (`45891`), `(2)` LAN Direta TCP/TLS 1.3 (`45892`), `(3)` P2P Internet UDP/QUIC com hole punching e `(4)` **Relay Cloudflare WebSocket/HTTPS 443** (atravessa qualquer CGNAT/firewall; eco real verificado em `631,4 ms`).
+  - **Host (`kaze-host`):** escuta simultaneamente em `0.0.0.0` e `[::]` (UDP `45891` + TCP `45892`) + Relay 443; aprovação visível via janela Win32 sempre-no-topo (`MessageBoxW`) em corrida com o banner da interface.
+  - **Viewer (`kaze-viewer`):** abre na hora com checklist de etapas (`✓`/`•`), botão `Cancelar`, erros em português simples + botão `Diagnosticar`, barra superior que some sozinha (volta ao encostar no topo), **Tela cheia (`F11`)**, indicador do caminho ativo, qualidade, FPS, monitor e áudio.
+  - **Bandeja e Instância Única (`kaze-app`):** `CreateMutexW` impede instâncias duplicadas; botão `Sair` pergunta *"Minimizar para a bandeja"* vs *"Sair completamente"*; encerramento limpa `kaze-host.exe`, `kaze-viewer.exe`, janela Edge isolada e remove o ícone da bandeja (`NIM_DELETE`) antes de finalizar.
+  - **Diagnóstico integrado + `scripts/diagnose.ps1`:** painel `✓/✗` em 1 clique + script standalone gerando `kaze-diagnostico-<PC>.txt`.
+- **Fase 3 — Auditoria & Interface Simplificada:**
+  - Home redesenhada para **2 cartões grandes** (*"Controlar outro PC"* e *"Permitir acesso a este PC"*), sem jargão técnico, com detecção automática na LAN e sem exigir IP/MAC manual.
+  - Funções ainda não validadas em 2 PCs (aba `Sessão` avançada) **ocultas** na interface e documentadas em [`docs/AUDITORIA_REQUISITOS.md`](./docs/AUDITORIA_REQUISITOS.md).
+
+---
+
 ## [1.0.3-stage-c-d] - 2026-12-14
 
 ### Adicionado & Corrigido (Etapa C — H.264 HW Real + Validação Carga Pesada/Internet)

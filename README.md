@@ -2,53 +2,54 @@
 
 > Aplicativo de acesso e controle remoto **100% gratuito, sem limite de sessão, sem anúncios e sem fins lucrativos**, focado em **ultra economia de RAM/CPU**, **latência mínima** e na estética limpa do ecossistema **Kaze**.
 
----
-
-## Status do Projeto
-
-- **Nome oficial:** **Kaze Link** (`風連`)
-- **Stack:** Rust Core (`DXGI` + `D3D11` + `QUIC/quinn` + `SendInput`) + Janela Nativa + Tauri v2 / Svelte 5
-- **Etapa atual:** **Projeto completo para Windows (Etapas 0–11 + Instalador Etapa A + Auto-Update Etapa B + Validação H.264 HW Etapa C + Segurança/Ciclo Etapa D concluídos e verificados)** — pronto para publicação da tag `v1.0.0` em `pureza-discord/Kaze-Link` e teste físico opcional Desktop ↔ Notebook via `kaze-bench.exe --listen` / `--connect`.
+- **Repositório oficial:** `https://github.com/pureza-discord/kaze-remote`
+- **Autor & Copyright:** `© 2026 taki` — Distribuído sob **CC BY-NC-ND 4.0 + Termos Kaze Link** ([`LICENSE`](./LICENSE)). Uso gratuito; **é proibida a venda, revenda, aluguel ou comercialização por terceiros**.
+- **Doações:** 100% opcionais via Pix dentro do app, sem pop-ups e sem recursos bloqueados.
 
 ---
 
-## Pilares e Metas
+## Como Funciona a Conexão (v1.0.2)
 
-- **Ultra Economia:** RAM `< 60 MB` em idle (`~10–18 MB` no daemon/tray), `< 150 MB` em sessão no host e `< 5%` de CPU em `1080p60` com encode por hardware.
-- **Latência Mínima:** input dedicado `< 20 ms` na LAN, `< 80 ms` glass-to-glass P2P na internet e política **zero-queue** (descartar frames antigos em vez de atrasar o controle).
-- **Prioridade Total do Dono:** qualquer movimento físico de mouse/teclado no host assume controle imediato (com tempo configurável, padrão `2 s`) + atalho de emergência para corte instantâneo.
-- **Segurança Inegociável:** criptografia ponta-a-ponta (TLS 1.3 / Ed25519 / PAKE) em vídeo, áudio, input e arquivos; sem coleta de dados pessoais.
-- **100% Gratuito:** sem paywalls, sem tempo limite; apoio voluntário opcional via sistema Pix reaproveitado do Kaze Launcher.
+O Kaze Link escolhe automaticamente o melhor caminho disponível entre os dois computadores, sem exigir abertura de portas no roteador:
+
+1. **LAN Direta (UDP/QUIC — porta 45891)** — menor latência na mesma rede local
+2. **LAN Direta (TCP/TLS 1.3 — porta 45892)** — fallback automático se UDP local estiver bloqueado
+3. **P2P Direto pela Internet (UDP/QUIC + hole punching)** — conexão direta entre redes diferentes
+4. **Relay Seguro Cloudflare (WebSocket/HTTPS porta 443)** — atravessa CGNAT simétrico e firewalls restritivos automaticamente
+
+---
+
+## Diagnóstico Rápido
+
+- **Dentro do app:** clique em **Diagnosticar conexão** no cartão *Permitir acesso a este PC* para ver o checklist `✓/✗`.
+- **Via PowerShell (nos dois PCs):**
+  ```powershell
+  .\scripts\diagnose.ps1
+  ```
+  Gera o arquivo `kaze-diagnostico-<NOME-DO-PC>.txt` com status da sinalização, Relay 443, portas locais, firewall e logs.
+
+---
+
+## Publicação de Atualizações Automáticas (GitHub Releases)
+
+1. Cadastre a chave privada Ed25519 (salva fora do Git em `%USERPROFILE%\.kaze-secrets\kaze-link-signing.key`) como Secret **`KAZE_SIGNING_KEY`** em `Settings -> Secrets and variables -> Actions` do repositório.
+2. Execute:
+   ```powershell
+   .\scripts\release.ps1 -Version 1.0.2
+   ```
+   O GitHub Actions (`.github/workflows/release.yml`) compila em `--release`, roda todos os testes, gera `KazeLink-Setup-v1.0.2.exe`, `KazeLink-Portable-v1.0.2-win64.zip`, `SHA256SUMS.txt` e `latest.json` assinado em Ed25519 e publica a Release automaticamente.
+3. Para atualizar o servidor Cloudflare Worker (`workers/kaze-signaling`):
+   ```powershell
+   .\scripts\deploy-worker.ps1
+   ```
 
 ---
 
 ## Documentação
 
-- [`DESIGN.md`](./DESIGN.md) — Análise do Kaze Launcher, Design System *Obsidian Ink*, temas, tipografia, componentes, sistema de doação e wireframes da interface.
-- [`ARQUITETURA.md`](./ARQUITETURA.md) — Hardware de referência, proposta de stack (Rust + D3D11 + QUIC + Tauri v2/Svelte 5), diagrama, subsistemas técnicos e análise de viabilidade das metas.
-- [`BENCHMARKS.md`](./BENCHMARKS.md) — Relatório final de benchmarks reais (RAM, CPU, latência, binários e testes).
-- [`docs/RELEASE_GUIDE.md`](./docs/RELEASE_GUIDE.md) — Guia passo a passo de criação do repositório `Kaze-Link`, backup da chave Ed25519, secrets e publicação.
-- [`docs/SECURITY_AND_TRUST.md`](./docs/SECURITY_AND_TRUST.md) — Auditoria de segurança, SignPath Foundation (assinatura open source gratuita), SmartScreen e varredura Windows Defender.
-- [`docs/MOBILE.md`](./docs/MOBILE.md) — Arquitetura e guia de build Android/iOS via `kaze-mobile-ffi`.
-- [`CHANGELOG.md`](./CHANGELOG.md) — Histórico de progresso por etapas.
-
----
-
-## Progresso por Etapas
-
-- [x] **Etapa 0:** Análise do launcher, `DESIGN.md`, `ARQUITETURA.md`
-- [x] **Etapa 1:** Protótipo mínimo (captura DXGI + encode + transporte QUIC P2P na LAN + viewer nativo)
-- [x] **Etapa 2:** Controle remoto (`SendInput` + hook de prioridade do dono + medição de latência)
-- [x] **Etapa 3:** Sinalização, código de acesso e conexão pela internet (STUN RFC 5389 + UDP hole punching + relay E2EE)
-- [x] **Etapa 4:** Seletor de qualidade/FPS + qualidade adaptativa (`AdaptiveController` + refinamento 4:4:4 + multi-monitor ao vivo)
-- [x] **Etapa 5:** Sistema de permissões + aprovação explícita + regra de prioridade do mouse (`2 s`)
-- [x] **Etapa 6:** Áudio bidirecional (`WASAPI` + codec 20 ms + jitter buffer <= 40 ms + toggle)
-- [x] **Etapa 7:** UI final com estética Kaze (`apps/desktop` Svelte 5 + 6 temas) + logo definitiva + tela de doação Pix (`resources/donate`)
-- [x] **Etapa 8:** Amigos, Meus Dispositivos, convites por deep link `kazelink://` e compartilhamento (Discord/WhatsApp)
-- [x] **Etapa 9:** Funcionalidades exclusivas (`kaze-features`: Dois PCs um fluxo, Wake-on-LAN, Bateria, Clipboard Rico, Dropzone/Arquivos, Gravação `.krec`, Perfil por App, Cortina/Chat/Laser/Quick Actions)
-- [x] **Etapa 10:** Segurança, hardening, script NSIS (`installer/kaze-link.nsi`), build portátil (`3,43 MB` ZIP) e manifesto de auto-update (`latest.json` + `SHA256SUMS.txt`)
-- [x] **Etapa 11:** Base Mobile FFI (`crates/kaze-mobile-ffi` + `kaze_mobile.h` + `docs/MOBILE.md`) (Android / iOS)
-- [x] **Etapa A:** Instalador profissional Inno Setup (`installer/kaze-link.iss`, `KazeLink-Setup-v1.0.0.exe` de `3,89 MB`, upgrade, desinstalação, `/VERYSILENT`, deep link `kazelink://`)
-- [x] **Etapa B:** Auto-Update via GitHub Releases `pureza-discord/Kaze-Link` (`kaze-sign` Ed25519 + SHA-256 + `ETag 304` + lock `409` em sessão ativa + rollback + tela Novidades)
-- [x] **Etapa C:** Encoder H.264 HW (`AMDh264Encoder`/NVENC/QSV) padrão no fluxo de internet, canal de input isolado, `LatestVideoRxMailbox`, benchmarks de carga pesada + rede simulada (`--listen` / `--connect` incluídos)
-- [x] **Etapa D:** Hardening HTTP anti-DNS-rebinding/CSRF, guia SignPath/SmartScreen, varredura real Windows Defender (`0` ameaças), ciclo completo limpar/instalar/atualizar/desinstalar/reinstalar/purge (`scripts/test-stage-d.ps1`) e `46/46` testes aprovados
+- [`docs/AUDITORIA_REQUISITOS.md`](./docs/AUDITORIA_REQUISITOS.md) — Auditoria função por função (estado real, o que foi testado e o que está oculto aguardando validação em 2 PCs).
+- [`DESIGN.md`](./DESIGN.md) — Design System *Obsidian Ink* do ecossistema Kaze e sistema de doação.
+- [`ARQUITETURA.md`](./ARQUITETURA.md) — Arquitetura Rust + Multi-transporte + Svelte 5.
+- [`docs/RELEASE_GUIDE.md`](./docs/RELEASE_GUIDE.md) — Guia de release, chaves Ed25519 e Secrets do GitHub.
+- [`docs/SECURITY_AND_TRUST.md`](./docs/SECURITY_AND_TRUST.md) — Segurança, assinatura de código e Windows Defender.
+- [`CHANGELOG.md`](./CHANGELOG.md) — Histórico de versões.

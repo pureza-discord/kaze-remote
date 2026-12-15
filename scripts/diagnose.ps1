@@ -44,17 +44,23 @@ try {
     Add-Line "  [ERRO] Falha no eco HTTPS: $_"
 }
 
-# 3) Teste de conexao TLS porta 443
+# 3) Teste rapido de conexao TCP 443 (Relay WebSocket/HTTPS)
 Add-Line ""
 Add-Line "[3] Conectividade TCP 443 (Relay WebSocket/HTTPS)"
 try {
     $hostName = ([System.Uri]$SignalingUrl).Host
-    $tnc = Test-NetConnection -ComputerName $hostName -Port 443 -WarningAction SilentlyContinue
-    if ($tnc.TcpTestSucceeded) {
-        Add-Line "  [OK] Porta 443 aberta para $hostName (RTT=$($tnc.PingReplyDetails.RoundtripTime) ms)"
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $tcpCli = New-Object System.Net.Sockets.TcpClient
+    $ar = $tcpCli.BeginConnect($hostName, 443, $null, $null)
+    $ok = $ar.AsyncWaitHandle.WaitOne(4000, $false)
+    if ($ok -and $tcpCli.Connected) {
+        $tcpCli.EndConnect($ar)
+        $sw.Stop()
+        Add-Line "  [OK] Porta TCP 443 aberta para $hostName ($($sw.ElapsedMilliseconds) ms)"
     } else {
-        Add-Line "  [ERRO] Porta 443 bloqueada para $hostName"
+        Add-Line "  [ERRO] Porta TCP 443 bloqueada ou timeout para $hostName"
     }
+    $tcpCli.Close()
 } catch {
     Add-Line "  [ERRO] Falha no teste TCP 443: $_"
 }
