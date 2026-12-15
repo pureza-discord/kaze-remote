@@ -3,7 +3,7 @@
 ; upgrade preservando %APPDATA%\KazeLink, modo silencioso (/VERYSILENT) e desinstalacao limpa.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "2.0.0"
 #endif
 
 #define MyAppName "Kaze Link"
@@ -123,8 +123,9 @@ Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Kaze Link H
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""Kaze Link Viewer"""; Tasks: firewall; Check: IsAdminInstallMode; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Kaze Link Viewer"" dir=in action=allow program=""{app}\kaze-viewer.exe"" enable=yes profile=any"; Tasks: firewall; Check: IsAdminInstallMode; Flags: runhidden
 
-; Botao final "Abrir Kaze Link agora"
+; Botao final "Abrir Kaze Link agora" (instalacao interativa) e relancamento silencioso (--after-update)
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--after-update"; Flags: nowait postinstall; Check: WizardSilent
 
 [UninstallRun]
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""Kaze Link Host (QUIC/LAN)"""; Check: IsAdminInstallMode; Flags: runhidden; RunOnceId: "DelFwHost"

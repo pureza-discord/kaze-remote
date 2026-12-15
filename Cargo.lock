@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-app"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "kaze-audio",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-audio"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "lz4_flex",
  "thiserror 2.0.21",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-bench"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-capture"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "kaze-proto",
  "thiserror 2.0.21",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-codec"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "kaze-capture",
  "kaze-proto",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-crypto"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "argon2",
  "ed25519-dalek",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-features"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "argon2",
  "base64",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-host"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-input"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "kaze-proto",
  "thiserror 2.0.21",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-mobile-ffi"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "kaze-crypto",
  "kaze-features",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-net"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-proto"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-sign"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-signaling"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-spike-webrtc"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-updater"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "kaze-features",
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "kaze-viewer"
-version = "1.0.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "bytes",

@@ -154,5 +154,19 @@ foreach ($name in @("kaze-app.log", "kaze-host.log", "kaze-viewer.log")) {
 }
 
 [System.IO.File]::WriteAllText($OutFile, ($lines -join "`r`n"), [System.Text.UTF8Encoding]::new($false))
+$zipOut = [System.IO.Path]::ChangeExtension($OutFile, ".zip")
+$stageDir = Join-Path $env:TEMP ("kaze-diag-" + (Get-Random))
+New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+Copy-Item $OutFile $stageDir -Force
+if (Test-Path $logsDir) {
+    Copy-Item (Join-Path $logsDir "*") $stageDir -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path $hsPath) {
+    Copy-Item $hsPath $stageDir -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+Compress-Archive -Path "$stageDir\*" -DestinationPath $zipOut -Force
+Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ""
 Write-Host "Relatorio salvo em: $OutFile" -ForegroundColor Cyan
+Write-Host "Pacote completo (.zip) salvo em: $zipOut" -ForegroundColor Green

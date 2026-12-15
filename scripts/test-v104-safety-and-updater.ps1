@@ -63,7 +63,9 @@ Write-Host "  Simulando update com kaze-app (PID=$($oldApp.Id)) + kaze-host + ka
 $updaterRun = Join-Path $env:TEMP "kaze-updater-test-run.exe"
 Copy-Item (Join-Path $rel "kaze-updater.exe") $updaterRun -Force
 
-$setupFile = Join-Path $dist "KazeLink-Setup-v1.0.4.exe"
+$setupItem = Get-ChildItem -Path $dist -Filter "KazeLink-Setup-v*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $setupItem) { throw "Nenhum KazeLink-Setup-v*.exe encontrado em $dist" }
+$setupFile = $setupItem.FullName
 $manifestFile = Join-Path $dist "latest.json"
 $argLine = "--setup `"$setupFile`" --manifest `"$manifestFile`" --install-dir `"$sandboxInstall`" --data-dir `"$sandboxData`" --relaunch-host --relaunch-headless"
 $procUpd = Start-Process -FilePath $updaterRun -ArgumentList $argLine -PassThru

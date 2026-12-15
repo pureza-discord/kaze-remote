@@ -67,6 +67,11 @@ jobs:
           "TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Append
           "IS_PRE=$(if ($chan -eq 'beta') { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Run E2E Safety, Job Object & Auto-Update Verification
+        shell: pwsh
+        run: |
+          .\scripts\test-v104-safety-and-updater.ps1
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

@@ -57,7 +57,7 @@ use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
@@ -71,7 +71,8 @@ fn init_child_kill_job_object() {
     unsafe {
         if let Ok(job) = CreateJobObjectW(None, None) {
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             let _ = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -1178,6 +1179,36 @@ async fn handle_api(
             open_folder_in_explorer(&logs_dir());
             ("200 OK", "application/json", serde_json::to_vec(&serde_json::json!({ "ok": true })).unwrap())
         }
+        ("POST", "/api/diagnose/zip") => {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ud = g.user_data.clone();
+            drop(g);
+            let zip_path = ud.join("KazeLink-Diagnostico.zip");
+            let logs = logs_dir();
+            let ps_script = format!(
+                "Compress-Archive -Path '{}\\*' -DestinationPath '{}' -Force",
+                logs.display(),
+                zip_path.display()
+            );
+            let ok = Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                open_folder_in_explorer(&ud);
+            }
+            (
+                "200 OK",
+                "application/json",
+                serde_json::to_vec(&serde_json::json!({
+                    "ok": ok,
+                    "path": zip_path.to_string_lossy()
+                }))
+                .unwrap(),
+            )
+        }
         ("POST", "/api/lan/scan") => {
             let my_fp = g.fingerprint.clone();
             drop(g);
@@ -1748,6 +1779,8 @@ fn launch_external_updater(
 ) -> bool {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let flags = DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
     let install_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -1774,7 +1807,9 @@ fn launch_external_updater(
         if relaunch_host {
             cmd.arg("--relaunch-host");
         }
-        if cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW).spawn().is_ok() {
+        if cmd.creation_flags(flags).spawn().is_ok()
+            || cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW).spawn().is_ok()
+        {
             return true;
         }
     }

@@ -4,6 +4,29 @@ Todas as entregas notáveis deste projeto serão registradas aqui, etapa por eta
 
 ---
 
+## [2.0.0] - 2026-12-15 (Reforma Completa v2.0 — Fases A a H)
+
+### Resumo das Fases C, D, E, F, G e H
+- **Fase C (Viewer completo):**
+  - Modos de escala **Ajustar**, **100% (1:1)**, **Preencher (Fill)** e **Tela Cheia (F11)**, Double Buffering GDI anti-flicker, `WM_ERASEBKGND` e coalescência de mouse.
+  - Barra flutuante clicável completa: Qualidade (`Auto/720p/1080p/1440p/4K`), FPS (`30/60/90/120`), **4 Perfis** (`Fluido`, `Nítido`, `Economia`, `Jogo`), Monitor, Áudio, Métricas (`Ctrl+Shift+M`) exibindo **"Pedido × Entregue"** e motivo da diferença, e **Tentar Direta**.
+  - Normalização automática de IDs de 9 dígitos (`482 917 305` / `482-917-305` / `482917305`).
+- **Fase D (Design System Obsidian Ink v2.0):**
+  - Tipografia legível (`corpo >= 14 px`, `inputs 16 px`, títulos `22–26 px`), grade de `8 px`, contraste `>= 4,5:1`, estados `hover/focus-visible/active/disabled`, botão primário **Conectar** sempre em destaque, chips de status distintos de botões, temas **Escuro/Claro** e **Escala da UI (`100% / 125% / 150%`)**.
+- **Fase E (Logo e Marca v2.0):**
+  - Logo redesenhada em grade geométrica (`風` estilizado + elo ciano `#5BC8E8`) em versões clara, escura, monocromática e favicon.
+  - Ícones multi-resolução regenerados (`icon.ico` `16/24/32/48/64/128/256 px`, `tray-idle.ico`, `tray-active.ico`, `icon.png`, `icon@2x.png`) embutidos em todos os `.exe`, bandeja, atalhos e instalador.
+- **Fase F (Auto-Update com 2 botões + Breakaway + CI E2E):**
+  - Interface simplificada para exatamente **2 botões**: **`[Verificar atualizações]`** e **`[Atualizar e reiniciar]`**, com progresso ao vivo, watchdog de 30 s + **"Abrir log"**.
+  - `kaze-updater.exe` lançado com `CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS`; Inno Setup reabre `kaze-app.exe --after-update` ao final da instalação silenciosa (`Check: WizardSilent`).
+  - Teste E2E automatizado (Job Object + segurança de teclado + `kaze-updater.exe` + rejeição de setup adulterado) integrado ao workflow `.github/workflows/release.yml`.
+- **Fase G & H (Instalador v2.0 + Segurança & Diagnóstico `.zip`):**
+  - Detecção e instalação automática do **Microsoft Edge WebView2 Runtime** no Inno Setup.
+  - Diagnóstico em 1 clique gerando **`KazeLink-Diagnostico.zip`** (`POST /api/diagnose/zip` e `scripts/diagnose.ps1`).
+  - Limpeza automática de instaladores legados no `package-windows.ps1`.
+
+---
+
 ## [1.1.0] - 2026-12-15 (Fase B — Fluxo de Produto estilo AnyDesk)
 
 ### Adicionado e Corrigido

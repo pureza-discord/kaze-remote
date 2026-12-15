@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use kaze_codec::HybridVideoDecoder;
 use kaze_crypto::DeviceIdentity;
-use kaze_features::runtime_ipc::{append_log, logs_dir, open_folder_in_explorer};
+use kaze_features::runtime_ipc::{append_log, logs_dir, normalize_device_id, open_folder_in_explorer};
 use kaze_features::social::{app_data_dir, load_state, parse_deep_link};
 use kaze_input::normalize_abs_coords;
 use kaze_net::{
@@ -44,7 +44,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_ESCAPE, VK_F11, VK_LEFT, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F11, VK_LEFT, VK_MENU, VK_RIGHT,
+    VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -128,6 +129,7 @@ impl GdiBackBuffer {
 enum ScaleMode {
     Fit,
     OneToOne,
+    Fill,
 }
 
 #[derive(Clone)]
@@ -269,7 +271,8 @@ impl ViewerShared {
         match *self.requested_fps.lock().unwrap() {
             FpsTarget::Fps30 => "30",
             FpsTarget::Fps60 => "60",
-            FpsTarget::Max(_) => "Máx",
+            FpsTarget::Max(90) => "90",
+            FpsTarget::Max(_) => "120",
         }
     }
 
@@ -389,6 +392,26 @@ fn compute_video_viewport(
                 frame_h: fh,
             }
         }
+        ScaleMode::Fill => {
+            // Preenche toda a área sem barras pretas preservando proporção (crop simétrico)
+            let scale = (aw as f64 / fw as f64).max(ah as f64 / fh as f64);
+            let src_w = ((aw as f64 / scale).round() as i32).clamp(1, fw);
+            let src_h = ((ah as f64 / scale).round() as i32).clamp(1, fh);
+            let src_x = (fw - src_w) / 2;
+            let src_y = (fh - src_h) / 2;
+            VideoViewport {
+                dst_x: area_x,
+                dst_y: area_y,
+                dst_w: aw,
+                dst_h: ah,
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                frame_w: fw,
+                frame_h: fh,
+            }
+        }
     }
 }
 
@@ -504,9 +527,9 @@ fn main() -> anyhow::Result<()> {
 
     let (raw_target, signal_url, force_direct) = parse_cli();
     let clean_target = if let Some(parsed) = parse_deep_link(&raw_target) {
-        parsed.addr.unwrap_or(parsed.code)
+        normalize_device_id(&parsed.addr.unwrap_or(parsed.code))
     } else {
-        raw_target.trim().to_string()
+        normalize_device_id(&raw_target)
     };
 
     append_log(
@@ -1841,6 +1864,7 @@ unsafe extern "system" fn wnd_proc(
                             let scale_label = match *shared.scale_mode.lock().unwrap() {
                                 ScaleMode::Fit => "Escala: Ajustar ▾",
                                 ScaleMode::OneToOne => "Escala: 100% ▾",
+                                ScaleMode::Fill => "Escala: Preencher ▾",
                             };
                             let mon_idx = *shared.selected_monitor.lock().unwrap();
                             let mon_cnt = shared.monitors.lock().unwrap().len().max(1);
@@ -1992,12 +2016,14 @@ unsafe extern "system" fn wnd_proc(
                                     let items = [
                                         (1usize, "30 FPS", matches!(cur, FpsTarget::Fps30)),
                                         (2, "60 FPS", matches!(cur, FpsTarget::Fps60)),
-                                        (3, "Máx (120 FPS)", matches!(cur, FpsTarget::Max(_))),
+                                        (3, "90 FPS", matches!(cur, FpsTarget::Max(90))),
+                                        (4, "120 FPS (Máx)", matches!(cur, FpsTarget::Max(v) if v >= 120)),
                                     ];
                                     if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
                                         let next = match sel {
                                             1 => FpsTarget::Fps30,
-                                            3 => FpsTarget::Max(120),
+                                            3 => FpsTarget::Max(90),
+                                            4 => FpsTarget::Max(120),
                                             _ => FpsTarget::Fps60,
                                         };
                                         *shared.requested_fps.lock().unwrap() = next;
@@ -2007,16 +2033,30 @@ unsafe extern "system" fn wnd_proc(
                                 "priority" => {
                                     let cur = *shared.requested_priority.lock().unwrap();
                                     let items = [
-                                        (1usize, "Fluidez (prioriza FPS)", cur == PriorityMode::Fluidity),
-                                        (2, "Nitidez (prioriza resolução/texto)", cur == PriorityMode::Sharpness),
+                                        (1usize, "Perfil: Fluido (60 FPS balanceado)", cur == PriorityMode::Fluidity),
+                                        (2, "Perfil: Nítido (prioriza texto/resolução)", cur == PriorityMode::Sharpness),
+                                        (3, "Perfil: Economia (720p · 30 FPS)", false),
+                                        (4, "Perfil: Jogo (1080p · 120 FPS · baixa latência)", false),
                                     ];
                                     if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
-                                        let next = if sel == 2 {
-                                            PriorityMode::Sharpness
-                                        } else {
-                                            PriorityMode::Fluidity
-                                        };
-                                        *shared.requested_priority.lock().unwrap() = next;
+                                        match sel {
+                                            2 => {
+                                                *shared.requested_priority.lock().unwrap() = PriorityMode::Sharpness;
+                                            }
+                                            3 => {
+                                                *shared.requested_preset.lock().unwrap() = QualityPreset::Hd720;
+                                                *shared.requested_fps.lock().unwrap() = FpsTarget::Fps30;
+                                                *shared.requested_priority.lock().unwrap() = PriorityMode::Fluidity;
+                                            }
+                                            4 => {
+                                                *shared.requested_preset.lock().unwrap() = QualityPreset::Fhd1080;
+                                                *shared.requested_fps.lock().unwrap() = FpsTarget::Max(120);
+                                                *shared.requested_priority.lock().unwrap() = PriorityMode::Fluidity;
+                                            }
+                                            _ => {
+                                                *shared.requested_priority.lock().unwrap() = PriorityMode::Fluidity;
+                                            }
+                                        }
                                         shared.push_quality_update();
                                     }
                                 }
@@ -2026,8 +2066,9 @@ unsafe extern "system" fn wnd_proc(
                                     let items = [
                                         (1usize, "Ajustar à janela (Proporção)", cur == ScaleMode::Fit && !is_fs),
                                         (2, "100% (1:1 com rolagem por setas)", cur == ScaleMode::OneToOne && !is_fs),
+                                        (5, "Preencher tela (sem barras pretas)", cur == ScaleMode::Fill && !is_fs),
                                         (3, if is_fs { "Sair da Tela Cheia (F11)" } else { "Tela Cheia (F11)" }, is_fs),
-                                        (4, if shared.hud_on.load(Ordering::Relaxed) { "Ocultar HUD de métricas" } else { "Mostrar HUD de métricas" }, shared.hud_on.load(Ordering::Relaxed)),
+                                        (4, if shared.hud_on.load(Ordering::Relaxed) { "Ocultar Métricas (Ctrl+Shift+M)" } else { "Mostrar Métricas (Ctrl+Shift+M)" }, shared.hud_on.load(Ordering::Relaxed)),
                                     ];
                                     if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
                                         match sel {
@@ -2038,6 +2079,11 @@ unsafe extern "system" fn wnd_proc(
                                             }
                                             2 => {
                                                 *shared.scale_mode.lock().unwrap() = ScaleMode::OneToOne;
+                                                shared.scroll_x.store(0, Ordering::Relaxed);
+                                                shared.scroll_y.store(0, Ordering::Relaxed);
+                                            }
+                                            5 => {
+                                                *shared.scale_mode.lock().unwrap() = ScaleMode::Fill;
                                                 shared.scroll_x.store(0, Ordering::Relaxed);
                                                 shared.scroll_y.store(0, Ordering::Relaxed);
                                             }
@@ -2186,6 +2232,16 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = (wparam.0 & 0xFFFF) as u16;
+                let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                // Ctrl+Shift+M: alterna overlay de métricas em tempo real
+                if ctrl_down && shift_down && !alt_down && vk == ('M' as u16) {
+                    let next = !shared.hud_on.load(Ordering::Relaxed);
+                    shared.hud_on.store(next, Ordering::Relaxed);
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
                 if vk == VK_F11.0 {
                     toggle_fullscreen(hwnd, shared);
                     return LRESULT(0);

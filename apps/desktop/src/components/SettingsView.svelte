@@ -36,13 +36,56 @@
   let pixCopied = $state(false);
   let updBusy = $state(false);
   let updProgress = $state<{ phase: string; percent: number; message: string } | null>(null);
+  let updTimeoutErr = $state('');
+  let uiScale = $state<'100' | '125' | '150'>(
+    ((typeof localStorage !== 'undefined' ? localStorage.getItem('kaze_ui_scale') : '100') as '100' | '125' | '150') || '100'
+  );
   let unattendedPwd = $state('');
   let unattendedMsg = $state('');
   let startupMsg = $state('');
 
   const installedVersion = $derived(
-    (updateStatus?.current_version && updateStatus.current_version.trim()) || appVersion || '1.0.5'
+    (updateStatus?.current_version && updateStatus.current_version.trim()) || appVersion || '2.0.0'
   );
+
+  function setUiScale(scale: '100' | '125' | '150'): void {
+    uiScale = scale;
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.uiScale = scale;
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('kaze_ui_scale', scale);
+    }
+  }
+
+  async function updateAndRestart(): Promise<void> {
+    updBusy = true;
+    updTimeoutErr = '';
+    updProgress = { phase: 'downloading', percent: 20, message: 'Baixando e verificando SHA-256 + Ed25519...' };
+    const watchdog = setTimeout(() => {
+      updTimeoutErr = 'A atualização demorou mais de 30 s. Clique em "Abrir log" para verificar o motivo.';
+      updBusy = false;
+    }, 30_000);
+    let iv: ReturnType<typeof setInterval> | null = null;
+    try {
+      if (!updateStatus?.downloaded_verified) {
+        await onDownloadUpdate();
+      }
+      updProgress = { phase: 'installing', percent: 60, message: 'Instalando e reiniciando Kaze Link...' };
+      iv = setInterval(async () => {
+        try {
+          const res = await fetch('/api/update/progress');
+          if (res.ok) updProgress = await res.json();
+        } catch {}
+      }, 450);
+      await onApplyUpdate('now');
+    } catch (e) {
+      updTimeoutErr = String(e);
+      updBusy = false;
+      clearTimeout(watchdog);
+      if (iv) clearInterval(iv);
+    }
+  }
 
   async function saveUnattended(enabled: boolean): Promise<void> {
     try {
@@ -191,6 +234,12 @@
         >
           Ultra-compacto
         </button>
+        <span class="dim" style="font-size:12px;margin-left:6px">Escala da UI:</span>
+        {#each (['100', '125', '150'] as const) as sc}
+          <button class="pill" class:active={uiScale === sc} onclick={() => setUiScale(sc)}>
+            {sc}%
+          </button>
+        {/each}
         <label class="row">
           <input
             type="checkbox"
@@ -306,46 +355,45 @@
               <div class="dim" style="font-size:11px;margin-top:3px">{updateStatus.available.release_notes}</div>
             </div>
             <div class="row-opts" style="margin-top:8px">
-              {#if !updateStatus.downloaded_verified}
-                <button class="primary" disabled={updBusy} onclick={() => void runUpd(onDownloadUpdate)}>
-                  Baixar e verificar
-                </button>
-              {:else}
-                <button
-                  class="primary"
-                  disabled={updBusy || updateStatus.session_active}
-                  onclick={() => void runUpd(() => onApplyUpdate('now'), true)}
-                >
-                  Atualizar agora
-                </button>
-                <button class="outline" disabled={updBusy} onclick={() => void runUpd(() => onApplyUpdate('on_exit'))}>
-                  {updateStatus.apply_on_exit ? 'Marcado p/ aplicar ao fechar' : 'Aplicar ao fechar'}
-                </button>
-              {/if}
+              <button
+                class="primary"
+                disabled={updBusy || updateStatus.session_active}
+                onclick={() => void updateAndRestart()}
+              >
+                Atualizar e reiniciar
+              </button>
+              <button class="outline" onclick={() => void api.openLogsFolder()}>
+                Abrir log
+              </button>
             </div>
             {#if updProgress && updProgress.percent > 0}
-              <div class="dim" style="font-size:11px;margin-top:6px">
+              <div class="dim" style="font-size:12px;margin-top:8px">
                 Progresso: <strong class="mono">{updProgress.percent}%</strong> — {updProgress.message}
               </div>
             {/if}
+            {#if updTimeoutErr}
+              <div style="color:var(--danger);font-size:12px;margin-top:6px">
+                {updTimeoutErr}
+              </div>
+            {/if}
             {#if updateStatus.session_active}
-              <div class="gold" style="font-size:11px;margin-top:6px">
-                Sessão remota ativa: a aplicação imediata fica bloqueada até você encerrar a sessão.
+              <div class="gold" style="font-size:12px;margin-top:6px">
+                Sessão remota ativa: encerre a sessão para atualizar e reiniciar.
               </div>
             {/if}
           </div>
         {/if}
 
         {#if updateStatus.last_rollback}
-          <div class="gold" style="font-size:11px;margin-top:8px">{updateStatus.last_rollback}</div>
+          <div class="gold" style="font-size:12px;margin-top:8px">{updateStatus.last_rollback}</div>
         {/if}
         {#if updateStatus.last_error}
-          <div style="color:var(--danger);font-size:11px;margin-top:8px">{updateStatus.last_error}</div>
+          <div style="color:var(--danger);font-size:12px;margin-top:8px">{updateStatus.last_error}</div>
         {/if}
 
         <div style="margin-top:10px">
           <button class="outline" disabled={updBusy} onclick={() => void runUpd(onCheckUpdate)}>
-            <RefreshCw size={13} /> Verificar atualizações agora
+            <RefreshCw size={14} /> Verificar atualizações
           </button>
         </div>
       {/if}
