@@ -1095,6 +1095,8 @@ dependencies = [
  "bytes",
  "kaze-capture",
  "kaze-codec",
+ "kaze-signaling",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2",

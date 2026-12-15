@@ -8,6 +8,8 @@
 
 export interface Env {
   SIGNALING_HUB: DurableObjectNamespace;
+  CF_TURN_TOKEN_ID?: string;
+  CF_TURN_API_TOKEN?: string;
 }
 
 interface HostRecord {
@@ -79,9 +81,74 @@ function normCode(raw: unknown): string {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const turnConfigured = Boolean(env.CF_TURN_TOKEN_ID && env.CF_TURN_API_TOKEN);
+
     if (request.method === "GET" && url.pathname === "/health") {
-      return json({ ok: true, service: "kaze-signaling", version: "1.0.2", relay_wss: true, now_ms: Date.now() });
+      return json({
+        ok: true,
+        service: "kaze-signaling",
+        version: "2.0.0-gate-a",
+        relay_wss: true,
+        turn_configured: turnConfigured,
+        now_ms: Date.now(),
+      });
     }
+
+    // Gera credenciais temporárias (TTL 3600 s) do Cloudflare Realtime TURN usando secrets do Worker.
+    // Nenhum segredo fica no app ou no repositório Git!
+    if ((request.method === "GET" || request.method === "POST") && url.pathname === "/v1/turn-credentials") {
+      const stunFallback = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
+      if (!turnConfigured) {
+        return json({
+          ok: true,
+          turn_enabled: false,
+          ttl: 3600,
+          iceServers: stunFallback,
+          note: "Configure CF_TURN_TOKEN_ID e CF_TURN_API_TOKEN via 'wrangler secret put' para ativar TURN.",
+        });
+      }
+      try {
+        const cfResp = await fetch(
+          `https://rtc.live.cloudflare.com/v1/turn/keys/${env.CF_TURN_TOKEN_ID}/credentials/generate-ice-servers`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${env.CF_TURN_API_TOKEN}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ ttl: 3600 }),
+          }
+        );
+        if (!cfResp.ok) {
+          return json({
+            ok: false,
+            turn_enabled: false,
+            error: `cloudflare_turn_http_${cfResp.status}`,
+            iceServers: stunFallback,
+          }, 502);
+        }
+        const data = (await cfResp.json()) as { iceServers?: unknown };
+        const servers = Array.isArray(data.iceServers)
+          ? data.iceServers
+          : data.iceServers
+            ? [data.iceServers]
+            : stunFallback;
+        return json({
+          ok: true,
+          turn_enabled: true,
+          ttl: 3600,
+          iceServers: servers,
+        });
+      } catch {
+        return json({
+          ok: false,
+          turn_enabled: false,
+          error: "cloudflare_turn_network_error",
+          iceServers: stunFallback,
+        }, 502);
+      }
+    }
+
     const id = env.SIGNALING_HUB.idFromName("global-hub-v1");
     const stub = env.SIGNALING_HUB.get(id);
     return stub.fetch(request);

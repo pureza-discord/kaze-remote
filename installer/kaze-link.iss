@@ -141,6 +141,51 @@ begin
   Exec('taskkill.exe', '/F /IM kaze-signaling.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+function IsWebView2Installed(): Boolean;
+var
+  Ver: String;
+begin
+  Result := False;
+  if RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
+    Result := True
+  else if RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
+    Result := True
+  else if RegQueryStringValue(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
+    Result := True;
+end;
+
+procedure EnsureWebView2Runtime();
+var
+  SetupPath: String;
+  ResultCode: Integer;
+begin
+  if IsWebView2Installed() then
+  begin
+    Log('Microsoft Edge WebView2 Runtime ja instalado.');
+    Exit;
+  end;
+  Log('WebView2 Runtime ausente — baixando Evergreen Bootstrapper oficial da Microsoft...');
+  SetupPath := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe');
+  if Exec('curl.exe', '-sSL --max-time 60 -o "' + SetupPath + '" "https://go.microsoft.com/fwlink/p/?LinkId=2124703"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) and FileExists(SetupPath) then
+  begin
+    Log('Executando instalador silencioso do WebView2 Runtime...');
+    Exec(SetupPath, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log('WebView2 Bootstrapper finalizou com codigo ' + IntToStr(ResultCode));
+  end
+  else
+  begin
+    Log('Aviso: nao foi possivel baixar o WebView2 Bootstrapper automaticamente (sem internet?).');
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    EnsureWebView2Runtime();
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopRunningKazeProcesses();

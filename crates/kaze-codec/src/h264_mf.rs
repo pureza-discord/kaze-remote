@@ -13,7 +13,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MF_EVENT_FLAG_NO_WAIT,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MFT_MESSAGE_SET_D3D_MANAGER,
+    MF_EVENT_FLAG_NO_WAIT,
     MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
@@ -34,6 +35,10 @@ const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID =
     GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c4d423);
 const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID =
     GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
+const CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE: GUID =
+    GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
 
 #[derive(Debug, Error)]
 pub enum MfError {
@@ -410,6 +415,7 @@ fn has_h264_idr(annex_b: &[u8]) -> bool {
 pub struct MfH264Encoder {
     mft: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
+    gpu_nv12: Option<crate::d3d11_nv12::D3d11Nv12Converter>,
     is_async: bool,
     pending_need_input: usize,
     inflight_frames: usize,
@@ -493,7 +499,22 @@ impl MfH264Encoder {
                 }
             }
 
-            // Configura baixa latência, CBR e GOP antes dos tipos se suportado
+            // Se for MFT de hardware (AMF/NVENC/QSV), ativa D3D11 Video Processor GPU (BGRA->NV12 zero-copy)!
+            let mut gpu_nv12 = None;
+            let mut display_name = name.to_string();
+            if is_hardware {
+                if let Ok(conv) = crate::d3d11_nv12::D3d11Nv12Converter::new(width, height, width, height) {
+                    if mft
+                        .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, conv.dxgi_manager_raw())
+                        .is_ok()
+                    {
+                        display_name = format!("{name} [D3D11-GPU-NV12]");
+                        gpu_nv12 = Some(conv);
+                    }
+                }
+            }
+
+            // Configura baixa latência, velocidade máxima (QualityVsSpeed=0), CBR e GOP antes dos tipos
             let gop = fps.max(1) * 2;
             if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
                 let v_true = VARIANT::from(true);
@@ -501,8 +522,11 @@ impl MfH264Encoder {
                 let v_zero = VARIANT::from(0u32);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &v_zero);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v_zero);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &v_zero);
                 let v_br = VARIANT::from(bitrate_bps);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &v_br);
+                let v_max_br = VARIANT::from(bitrate_bps.saturating_mul(3) / 2);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &v_max_br);
                 let v_gop = VARIANT::from(gop);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &v_gop);
             }
@@ -533,10 +557,15 @@ impl MfH264Encoder {
 
             // Reaplica CodecAPI após SetOutputType para MFTs que resetam defaults (AMD AMF)
             if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                let v_true = VARIANT::from(true);
+                let _ = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_true);
                 let v_zero = VARIANT::from(0u32);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v_zero);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &v_zero);
                 let v_br = VARIANT::from(bitrate_bps);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &v_br);
+                let v_max_br = VARIANT::from(bitrate_bps.saturating_mul(3) / 2);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &v_max_br);
                 let v_gop = VARIANT::from(gop);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &v_gop);
             }
@@ -595,11 +624,12 @@ impl MfH264Encoder {
             Ok(Self {
                 mft,
                 events,
+                gpu_nv12,
                 is_async,
                 pending_need_input: 0,
                 inflight_frames: 0,
                 is_hardware,
-                name: name.to_string(),
+                name: display_name,
                 width,
                 height,
                 in_stride,
@@ -609,6 +639,10 @@ impl MfH264Encoder {
                 frame_idx: 0,
             })
         }
+    }
+
+    pub fn is_gpu_nv12_active(&self) -> bool {
+        self.gpu_nv12.is_some()
     }
 
     pub fn is_hardware(&self) -> bool {
@@ -653,15 +687,20 @@ impl MfH264Encoder {
                 }
             }
 
-            let in_sample = create_nv12_sample_direct(
-                bgra,
-                self.width,
-                self.height,
-                self.in_stride,
-                self.in_plane_h,
-                ts_100ns,
-                dur_100ns,
-            )?;
+            let in_sample = if let Some(conv) = self.gpu_nv12.as_mut() {
+                conv.bgra_to_nv12_sample(bgra, ts_100ns, dur_100ns)
+                    .map_err(MfError::Api)?
+            } else {
+                create_nv12_sample_direct(
+                    bgra,
+                    self.width,
+                    self.height,
+                    self.in_stride,
+                    self.in_plane_h,
+                    ts_100ns,
+                    dur_100ns,
+                )?
+            };
 
             if self.is_async {
                 let ev_gen = self

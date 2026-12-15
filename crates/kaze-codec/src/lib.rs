@@ -4,6 +4,7 @@
 //! - `HybridVideoEncoder` / `HybridVideoDecoder`: H.264 HW como padrão para internet/carga pesada + KazeTileLz4 para LAN/refinamento
 //! - Redimensionamento rápido BGRA para presets 4K/2K/1080p/720p
 
+pub mod d3d11_nv12;
 pub mod h264_mf;
 
 use h264_mf::{MfH264Decoder, MfH264Encoder};
