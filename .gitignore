@@ -1,0 +1,26 @@
+# Segredos, tokens e chaves privadas (NUNCA versionar)
+*.key
+*.pem
+*.pfx
+*.p12
+.env
+.env.*
+.kaze-secrets/
+.wrangler/
+
+# Builds, dependencias e artefatos (binarios vao apenas nas Releases)
+/target/
+/dist/
+node_modules/
+/apps/desktop/dist/
+*.exe
+*.zip
+*.msi
+
+# Logs, estado local e gravacoes
+*.log
+*.jsonl
+*.krec
+*.tmp
+host-status.json
+host-decision.json

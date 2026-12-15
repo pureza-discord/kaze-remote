@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F1826"/>
+      <stop offset="100%" stop-color="#06090F"/>
+    </linearGradient>
+    <linearGradient id="cyan2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#5BC8E8"/>
+      <stop offset="100%" stop-color="#9BE9FF"/>
+    </linearGradient>
+    <linearGradient id="gold2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F0C86B"/>
+      <stop offset="100%" stop-color="#C99234"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg2)" stroke="#24354C" stroke-width="4"/>
+  <!-- Opcao 2: Duas telas conectadas por ponte de vento (Kaze Link) -->
+  <rect x="44" y="64" width="96" height="68" rx="12" fill="none" stroke="url(#cyan2)" stroke-width="11"/>
+  <rect x="116" y="124" width="96" height="68" rx="12" fill="#0B121D" stroke="url(#gold2)" stroke-width="11"/>
+  <path d="M84 152 C84 176, 100 176, 114 166" fill="none" stroke="url(#cyan2)" stroke-width="9" stroke-linecap="round"/>
+  <path d="M172 104 C172 80, 156 80, 142 90" fill="none" stroke="url(#gold2)" stroke-width="9" stroke-linecap="round"/>
+</svg>

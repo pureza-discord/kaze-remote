@@ -1,0 +1,19 @@
+[package]
+name = "kaze-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+kaze-audio = { path = "../kaze-audio" }
+kaze-capture = { path = "../kaze-capture" }
+kaze-codec = { path = "../kaze-codec" }
+kaze-crypto = { path = "../kaze-crypto" }
+kaze-features = { path = "../kaze-features" }
+kaze-net = { path = "../kaze-net" }
+kaze-proto = { path = "../kaze-proto" }
+kaze-signaling = { path = "../kaze-signaling" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+windows.workspace = true

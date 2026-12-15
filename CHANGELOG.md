@@ -1,0 +1,126 @@
+# Changelog
+
+Todas as entregas notáveis deste projeto serão registradas aqui, etapa por etapa.
+
+---
+
+## [1.0.3-stage-c-d] - 2026-12-14
+
+### Adicionado & Corrigido (Etapa C — H.264 HW Real + Validação Carga Pesada/Internet)
+- **Encoder H.264 Hardware padrão (`crates/kaze-codec/src/h264_mf.rs`, `kaze-host`, `kaze-viewer`):**
+  - Pipeline `MfH264Encoder` (`AMDh264Encoder` / NVENC / QSV) com CBR, GOP 2s e `CODECAPI_AV_LOW_LATENCY_MODE`, somado a `MfH264Decoder` com `MF_LOW_LATENCY=1` como caminho padrão para internet/carga pesada (`CodecPreference::Auto`), mantendo `KazeTileLz4 4:4:4` para modo LAN/fallback.
+  - Otimizações de passagem única 2×2 em `bgra_to_nv12_into` / `nv12_to_bgra`, gravação direta em `IMFMediaBuffer` e isolamento do encoder em thread dedicada de SO (`kaze-encode`) via canal limitado (`try_send`) em `kaze-host` para jamais bloquear o canal de input QUIC.
+- **Correções críticas descobertas pelo benchmark real (`kaze-net`):**
+  - Corrigido bug de enquadramento de **2 bytes** em streams `open_uni()` (`hdr.truncate(VIDEO_CHUNK_HEADER_SIZE)` em `send_video_frame`).
+  - Frames H.264/HEVC agora usam sempre `open_uni()` (evitando perda em cascata de P-frames grandes sob perda de pacotes na internet), enquanto `InputDatagram` / `InputAck` e pequenos deltas `KazeTileLz4` permanecem em datagramas QUIC não-blocantes.
+  - Adicionado `LatestVideoRxMailbox` consciente de keyframes IDR em `kaze-net` para impedir que P-frames fora de ordem sobrescrevam o keyframe inicial antes do decode.
+- **Benchmarks reais executados (`target/release/kaze-bench.exe`, também com modo `--listen` / `--connect`):**
+  - `720p60` H.264 HW carga pesada: **`56,8 fps`**, `Glass avg=33,43 ms`, `Input avg=0,303 ms` (`p99=1,179 ms`).
+  - `1080p30` H.264 HW carga pesada: **`30,0 fps`** (`4,94 Mbps`), `Glass avg=63,07 ms`, `Input avg=0,286 ms` (`p99=0,766 ms`).
+  - `1080p60` H.264 HW carga pesada contínua (RX 550 NV12 CPU→GPU): **`33,5 fps`** (`9,95 Mbps`, `Encode avg=26,02 ms`), `Input avg=0,338 ms` (`p99=1,378 ms`).
+  - Internet simulada via proxy UDP FIFO (`30 ms + 1%` perda P2P e `50 ms + 2%` perda Relay): Input RTT `43,46 ms` / `61,19 ms` avg sem head-of-line blocking e bitrate controlado (`4,65` / `1,37 Mbps`).
+
+### Adicionado & Validado (Etapa D — Segurança, Defender e Ciclo Completo)
+- Hardening HTTP em `kaze-app` (`is_allowed_local_request` contra DNS Rebinding/CSRF + headers `X-Content-Type-Options: nosniff` e `X-Frame-Options: DENY`).
+- Criados [`docs/SECURITY_AND_TRUST.md`](./docs/SECURITY_AND_TRUST.md) (SignPath Foundation, SmartScreen, mitigação Defender) e [`scripts/test-stage-d.ps1`](./scripts/test-stage-d.ps1).
+- **`46/46`** testes aprovados (`cargo test --workspace`), varredura real Windows Defender (`MpCmdRun.exe -Scan -ScanType 3`) com **`0` ameaças** nos 5 binários/setup, e teste completo de instalação limpa → HTTP 403 → upgrade `1.0.0 → 1.0.1` → desinstalação mantendo dados → reinstalação → purge aprovado.
+- Artefatos finais v1.0.0 atualizados: `KazeLink-Setup-v1.0.0.exe` (**3,89 MB**), `KazeLink-Portable-v1.0.0-win64.zip` (**3,62 MB**), `SHA256SUMS.txt` e `latest.json` (`VERIFY_OK`).
+
+---
+
+## [1.0.2-stage-b] - 2026-12-14
+
+### Adicionado (Etapa B — Auto-Update Seguro via GitHub Releases)
+- Repositório oficial apontado exclusivamente para **`pureza-discord/Kaze-Link`** (removidas todas as referências provisórias ao `Kaze-Releases`).
+- Ferramenta CLI [`crates/kaze-sign`](./crates/kaze-sign/src/main.rs) (`keygen`, `sign`, `verify`) usando **Ed25519**; chave privada salva fora do Git em `%USERPROFILE%\.kaze-secrets\kaze-link-signing.key` (protegida por `.gitignore` e ACL) e chave pública embutida em [`updater.rs`](./crates/kaze-features/src/updater.rs).
+- Engine de atualização em `updater.rs` + endpoints no `kaze-app.exe` + UI Svelte 5 (`TitleBar`, `SettingsView`, `WhatsNewModal`):
+  - Checagem ao abrir + a cada **6h + jitter aleatório (0–30 min)** com `ETag` / `If-None-Match` (`HTTP 304`).
+  - Canais **Estável** e **Beta**.
+  - Bloqueio automático (`HTTP 409`) quando há sessão ativa em andamento, com opção **"Aplicar ao fechar"**.
+  - Rejeição obrigatória de URLs externas, assinatura Ed25519 inválida e SHA-256 adulterado.
+  - Helper isolado `--apply-helper` com backup, validação `--self-check`, **rollback automático** se a nova versão falhar e tela **"Novidades"** pós-atualização.
+- Automação: [`.github/workflows/release.yml`](./.github/workflows/release.yml), [`scripts/release.ps1`](./scripts/release.ps1) e [`docs/RELEASE_GUIDE.md`](./docs/RELEASE_GUIDE.md).
+- **Testes reais da Etapa B aprovados:** `ETag 304`, rejeição de assinatura/SHA-256 adulterados, bloqueio `409` em sessão ativa, upgrade real `1.0.0 → 1.0.1` com tela Novidades e rollback automático ao testar versão `1.0.2` quebrada.
+
+---
+
+## [1.0.1-stage-a] - 2026-12-14
+
+### Adicionado (Etapa A — Instalador Profissional Inno Setup)
+- Script completo [`installer/kaze-link.iss`](./installer/kaze-link.iss) (Inno Setup 6.7.3) em PT-BR, tema escuro moderno (`WizardStyle=modern dark`) e arte Obsidian Ink (`resources/branding/wizard-sidebar*.bmp`, `wizard-small*.bmp`), licença [`LICENSE`](./LICENSE).
+- Instalação em `%LOCALAPPDATA%\Programs\KazeLink` sem exigir administrador (com opção para todos os usuários), componentes opcionais, atalhos, inicialização automática, modo Host em segundo plano, associação `kazelink://`, regras de firewall opcionais (quando admin), upgrade por cima encerrando processos ativos e preservando `%APPDATA%\KazeLink`, desinstalador com escolha de manter/apagar dados e suporte a `/VERYSILENT`.
+- Empacotador [`scripts/package-windows.ps1`](./scripts/package-windows.ps1) gerando `dist/KazeLink-Setup-v1.0.0.exe` (**3,80 MB**), `dist/KazeLink-Portable-v1.0.0-win64.zip` (**3,48 MB**), `SHA256SUMS.txt` e `latest.json`.
+- **Testes reais da Etapa A aprovados:** instalação limpa em `6,524 s` (`10,84 MB` RAM no `kaze-app.exe` instalado), upgrade `1.0.0 → 1.0.1` com app em execução em `8,683 s` preservando `%APPDATA%\KazeLink`, desinstalação limpa em `6,177 s`.
+
+---
+
+## [1.0.0] - 2026-12-14
+
+### Adicionado (Etapas 7, 8, 9, 10 & 11)
+- **Etapa 7 (`apps/desktop` + `crates/kaze-app`):**
+  - Interface completa em Svelte 5 (`122 KB` / `41 KB` gzip) com os 6 temas do Kaze Launcher (`Yasuo 風`, `Jett 刃`, `Sakura 桜`, `Sumi 墨`, `Torii 鳥`, `Claro 紙`), densidade compacta/ultra-compacta e animação reduzida.
+  - Card de doação Pix reaproveitado de `resources/donate/` (sem pop-ups) e binário unificado `kaze-app.exe` (`1,03 MB`, `10,85 MB` RAM em execução).
+- **Etapa 8 (`kaze-features::social` + Views):**
+  - Gerenciamento de **Meus Dispositivos** e **Amigos**, deep links `kazelink://connect?...` e convites prontos para WhatsApp e Discord.
+- **Etapa 9 (`kaze-features`):**
+  - Modo *"Dois PCs, um fluxo"* (`edge_flow.rs`), Wake-on-LAN (`wol.rs`), Telemetria de bateria Win32 (`battery.rs`), Clipboard rico com pausa de privacidade (`clipboard.rs`), Transferência segura com sanitização + SHA-256 (`files.rs`), Gravação local `.krec` (`recording.rs`), Chat/Laser/Quick Actions/Perfil por App (`annotations.rs`).
+- **Etapa 10 (`installer/` + `scripts/package-windows.ps1` + `updater.rs`):**
+  - Script NSIS `installer/kaze-link.nsi`, empacotador Windows gerando `dist/KazeLink-Portable-v1.0.0-win64.zip` (`3,43 MB`), `SHA256SUMS.txt` e `latest.json` com verificação SHA-256/SemVer.
+- **Etapa 11 (`crates/kaze-mobile-ffi` + `docs/MOBILE.md`):**
+  - Biblioteca `cdylib`/`staticlib` com header C `kaze_mobile.h` e guia completo Android (JNI/`cargo-ndk`/MediaCodec) e iOS (XCFramework/VideoToolbox).
+- **Verificação Final:** `38/38` testes aprovados (`cargo test --workspace`), smoke test HTTP real em `kaze-app.exe` e benchmarks consolidados em [`BENCHMARKS.md`](./BENCHMARKS.md).
+
+---
+
+## [0.2.0-stage6] - 2026-12-14
+
+### Adicionado (Etapas 3, 4, 5 & 6)
+- **Etapa 3 (`kaze-signaling` + `kaze-net`):**
+  - Servidor minimalista stateless em memória (`SignalingServer` + binário `kaze-signaling.exe` de `672 KB`), com TTL automático e presença online.
+  - STUN RFC 5389 (`stun_discover_public_addr` + `run_stun_server`) e UDP Relay opaco E2EE (`run_udp_relay`).
+  - `punch_udp_hole`, `connect_smart` (LAN → P2P → Relay) e `ReconnectPolicy` com backoff rápido.
+- **Etapa 4 (`kaze-codec` + `kaze-host`):**
+  - `AdaptiveController` com modos **Fluidez** (preserva FPS) vs **Nitidez** (preserva resolução) + quantização progressiva (`quant_step`) e **refinamento 4:4:4 lossless sob demanda** após `300 ms` de tela parada.
+  - Troca de monitor (`SelectMonitor`) e qualidade (`QualityUpdate`) ao vivo sem derrubar a sessão QUIC.
+- **Etapa 5 (`kaze-crypto` + `kaze-proto` + `kaze-host`):**
+  - `AccessLevel` (`ViewOnly`, `ViewAndControl`, `FullAccess`), `SessionPolicy` com aprovação interativa, acesso não supervisionado (Argon2id + `TrustedDevice` com revogação instantânea), rate-limiter e notificações em tempo real de `OwnerStateChanged`.
+- **Etapa 6 (`kaze-audio`):**
+  - `KazeAudioCodec` (20 ms delta-PCM + LZ4, encode `39 µs` / decode `4 µs`), `AudioJitterBuffer` (máximo 2 pacotes = `40 ms`) e `probe_audio_devices()` via WASAPI.
+- **Benchmarks Reais (`kaze-bench.exe` — 27/27 testes aprovados):**
+  - RAM Idle: `9,00 MB` WS / `2,61 MB` Privada (meta `< 60 MB`)
+  - RAM Sessão (Host+Cli): `43,02 MB` WS / `31,73 MB` Privada (meta `< 150 MB`)
+  - CPU 1080p60: `1,61%` (meta `< 5%`)
+  - Input RTT LAN: `p50 = 0,234 ms` | `p95 = 0,355 ms` | `p99 = 0,836 ms`
+  - Signaling Reg+Resolve: `1,00 ms` | STUN: `0,45 ms` | Relay E2EE 1-way: `0,22 ms`
+
+---
+
+## [0.1.0-stage2] - 2026-12-14
+
+### Adicionado (Etapas 1 & 2)
+- Identidade visual definitiva **Kaze Link (`風連`)** em `resources/branding/` (`logo-dark.svg`, `logo-light.svg`, versões horizontais, `tray-idle/active.svg/.ico`, `icon.png`, `icon.ico`, `favicon.svg`).
+- Reaproveitamento oficial do sistema de doação do Kaze Launcher em `resources/donate/` (`donate.json`, `qr-code.png`, `README.txt`).
+- Workspace Rust completo (`Cargo.toml`):
+  - `kaze-proto`: protocolo binário compacto separado para vídeo, input (`<= 24 B`), `InputAck` e controle.
+  - `kaze-crypto`: Ed25519, TLS 1.3 efêmero para QUIC, códigos de acesso, Argon2id, rate limiter e audit log JSONL.
+  - `kaze-capture`: DXGI Desktop Duplication com Dirty Rects, fallback GDI, capturador sintético e `LatestFrameMailbox` (profundidade máxima `1`).
+  - `kaze-codec`: probe de Hardware Encoder MFT (`AMDh264Encoder` detectado) + codec `KazeTileLz4` 4:4:4 delta-tile e downscale BGRA.
+  - `kaze-net`: transporte QUIC (`quinn`) com datagrams prioritários para input, stream/datagram híbrido zero-queue para vídeo e descoberta LAN (`LanDiscovery`).
+  - `kaze-input`: `WindowsInputInjector` (`SendInput` + `KAZE_INPUT_MAGIC`) e `OwnerPriorityGuard` com hooks Win32 (`WH_MOUSE_LL` / `WH_KEYBOARD_LL`, 2s de prioridade do dono + `Ctrl+Alt+Pause`).
+  - Binários: `kaze-host.exe` (2,52 MB), `kaze-viewer.exe` (2,51 MB) e `kaze-bench.exe` (2,58 MB).
+- **Benchmarks Reais (`kaze-bench.exe` em i7-7700 + RX 550):**
+  - RAM Idle: `9,55 MB` WS / `2,67 MB` Privada (meta `< 60 MB`)
+  - RAM Sessão (Host+Cli): `52,03 MB` WS / `39,79 MB` Privada (meta `< 150 MB`)
+  - CPU 1080p60: `1,14%` (meta `< 5%`)
+  - Input RTT LAN: `p50 = 0,223 ms` | `p95 = 0,355 ms` | `p99 = 0,600 ms` (meta `< 20 ms`)
+  - `18/18` testes automatizados aprovados (`cargo test --workspace`).
+
+---
+
+## [0.0.0-stage0] - 2026-12-14
+
+### Adicionado (Etapa 0)
+- Análise completa da stack e do design system do **Kaze Launcher** (`base.css`, `themes.ts`, `icons.ts`, `SettingsView.svelte`, `donate.ts` e `Kaze-Releases/assets`).
+- [`DESIGN.md`](./DESIGN.md) documentando a paleta *Obsidian Ink*, os 6 temas embutidos + personalizado, tipografia, componentes base, diretrizes de animação zero-CPU, reaproveitamento do sistema de doação (`resources/donate`) e layout minimalista do novo app.
+- [`ARQUITETURA.md`](./ARQUITETURA.md) com levantamento do hardware/toolchains locais, proposta de arquitetura em Rust (`DXGI` + `D3D11` zero-copy + `QUIC/quinn` + `SendInput`) com UI leve em Tauri v2 / Svelte 5 (ou alternativa nativa Rust), diagrama Mermaid e análise honesta de viabilidade das metas de desempenho.
+- [`README.md`](./README.md) com visão geral e checklist das etapas 0 a 11.

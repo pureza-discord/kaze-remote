@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1520"/>
+      <stop offset="100%" stop-color="#070A10"/>
+    </linearGradient>
+    <linearGradient id="cyan1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7EE2FF"/>
+      <stop offset="100%" stop-color="#2FA4CC"/>
+    </linearGradient>
+    <linearGradient id="gold1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F2CE7E"/>
+      <stop offset="100%" stop-color="#C69438"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg1)" stroke="#223247" stroke-width="4"/>
+  <!-- Opcao 1: Monograma K geometrico + fluxo bidirecional -->
+  <path d="M68 58 L68 198" stroke="url(#cyan1)" stroke-width="20" stroke-linecap="round"/>
+  <path d="M174 62 L102 128 L178 194" fill="none" stroke="url(#cyan1)" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="184" cy="128" r="14" fill="url(#gold1)"/>
+  <path d="M132 128 L164 128" stroke="url(#gold1)" stroke-width="8" stroke-linecap="round"/>
+</svg>

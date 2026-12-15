@@ -1,0 +1,9 @@
+[package]
+name = "kaze-capture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kaze-proto = { path = "../kaze-proto" }
+thiserror.workspace = true
+windows.workspace = true

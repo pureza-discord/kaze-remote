@@ -1,0 +1,15 @@
+[package]
+name = "kaze-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes.workspace = true
+kaze-crypto = { path = "../kaze-crypto" }
+kaze-proto = { path = "../kaze-proto" }
+kaze-signaling = { path = "../kaze-signaling" }
+quinn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

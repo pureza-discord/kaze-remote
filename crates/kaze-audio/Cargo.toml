@@ -1,0 +1,9 @@
+[package]
+name = "kaze-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lz4_flex.workspace = true
+thiserror.workspace = true
+windows.workspace = true

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 72" width="360" height="72" fill="none">
+  <defs>
+    <linearGradient id="bgH" x1="4" y1="4" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#132230"/>
+      <stop offset="100%" stop-color="#080B10"/>
+    </linearGradient>
+    <linearGradient id="rimH" x1="4" y1="4" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5BC8E8"/>
+      <stop offset="100%" stop-color="#276E88"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="64" height="64" rx="14" fill="url(#bgH)" stroke="url(#rimH)" stroke-width="3"/>
+  <path d="M17 27 C26 18, 43 18, 54 27 C45 25, 34 27, 27 33 L43 33 L38 37.5 L18.5 37.5 C15.8 37.5, 14.3 30, 17 27 Z" fill="#5BC8E8"/>
+  <path d="M55 45 C46 54, 29 54, 18 45 C27 47, 38 45, 45 39 L29 39 L34 34.5 L53.5 34.5 C56.2 34.5, 57.7 42, 55 45 Z" fill="#276E88"/>
+  <circle cx="36" cy="36" r="3" fill="#080B10" stroke="#D9AE55" stroke-width="1.5"/>
+  <text x="86" y="43" font-family="'Inter', 'Segoe UI', system-ui, sans-serif" font-weight="700" font-size="28" fill="#F2EFE9" letter-spacing="-0.4">Kaze <tspan fill="#5BC8E8">Link</tspan></text>
+  <text x="242" y="42" font-family="'Noto Sans JP', 'Yu Gothic UI', sans-serif" font-weight="600" font-size="16" fill="#D9AE55">風連</text>
+</svg>

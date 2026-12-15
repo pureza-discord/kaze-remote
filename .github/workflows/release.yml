@@ -1,0 +1,75 @@
+name: Release Windows (Kaze Link)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag de versao (ex.: v1.1.0)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Svelte 5 Frontend
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Workspace Tests
+        run: cargo test --workspace
+
+      - name: Build Release & Package (Setup + Portable + latest.json)
+        shell: pwsh
+        env:
+          KAZE_SIGNING_KEY: ${{ secrets.KAZE_SIGNING_KEY }}
+        run: |
+          $rawTag = if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ github.event.inputs.tag }}') {
+            '${{ github.event.inputs.tag }}'
+          } elseif ('${{ github.ref_type }}' -eq 'tag') {
+            '${{ github.ref_name }}'
+          } else {
+            "v1.0.${{ github.run_number }}"
+          }
+          $ver = $rawTag.TrimStart('v')
+          $chan = if ($ver -match '-') { 'beta' } else { 'stable' }
+          .\scripts\package-windows.ps1 -Version $ver -Channel $chan
+          "TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "IS_PRE=$(if ($chan -eq 'beta') { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          prerelease: ${{ env.IS_PRE }}
+          generate_release_notes: true
+          files: |
+            dist/KazeLink-Setup-v*.exe
+            dist/KazeLink-Portable-v*-win64.zip
+            dist/SHA256SUMS.txt
+            dist/latest.json

@@ -1,0 +1,11 @@
+[package]
+name = "kaze-codec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kaze-capture = { path = "../kaze-capture" }
+kaze-proto = { path = "../kaze-proto" }
+lz4_flex.workspace = true
+thiserror.workspace = true
+windows.workspace = true

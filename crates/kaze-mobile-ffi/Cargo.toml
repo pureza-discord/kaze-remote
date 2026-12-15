@@ -1,0 +1,12 @@
+[package]
+name = "kaze-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+kaze-crypto = { path = "../kaze-crypto" }
+kaze-features = { path = "../kaze-features" }
+kaze-proto = { path = "../kaze-proto" }

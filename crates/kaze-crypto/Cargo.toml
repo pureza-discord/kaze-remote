@@ -1,0 +1,17 @@
+[package]
+name = "kaze-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+argon2.workspace = true
+ed25519-dalek.workspace = true
+kaze-proto = { path = "../kaze-proto" }
+quinn.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
