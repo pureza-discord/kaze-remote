@@ -23,12 +23,12 @@ Write-Output "=== Preparando Release $tag ==="
 $cargoToml = Join-Path $root 'Cargo.toml'
 $cargoTxt = Get-Content $cargoToml -Raw
 $cargoTxt = $cargoTxt -replace '(?m)^version = "[^"]+"', "version = `"$cleanVer`""
-Set-Content -Path $cargoToml -Value $cargoTxt -NoNewline -Encoding UTF8
+[System.IO.File]::WriteAllText($cargoToml, $cargoTxt, [System.Text.UTF8Encoding]::new($false))
 
 $pkgJson = Join-Path $root 'apps\desktop\package.json'
 $pkgObj = Get-Content $pkgJson -Raw | ConvertFrom-Json
 $pkgObj.version = $cleanVer
-$pkgObj | ConvertTo-Json -Depth 5 | Set-Content -Path $pkgJson -Encoding UTF8
+[System.IO.File]::WriteAllText($pkgJson, ($pkgObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
 
 # 2) Build frontend + testes completos
 Push-Location (Join-Path $root 'apps\desktop')
