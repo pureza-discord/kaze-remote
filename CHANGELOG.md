@@ -4,6 +4,33 @@ Todas as entregas notáveis deste projeto serão registradas aqui, etapa por eta
 
 ---
 
+## [1.0.3] - 2026-12-15
+
+### Corrigido (Prioridade 1 — LAN Direta, Adaptadores Virtuais e Ordem de Rotas)
+- **Descoberta de IPs LAN reais (`crates/kaze-signaling/src/http_client.rs`):** reescrita usando Win32 `GetAdaptersAddresses` para listar todas as interfaces físicas Ethernet/Wi-Fi e **ignorar adaptadores virtuais/VPN** (`VirtualBox`, `Hyper-V`, `vEthernet`, `WSL`, `VMware`, `Docker`, `Tailscale`, `WireGuard`, `OpenVPN`, `ZeroTier`, `Loopback`, `169.254.x.x`).
+- **Ordem estrita de preferência no Viewer (`kaze-viewer`):**
+  1. **LAN Direta** (todos os candidatos LAN + beacon UDP 45890 ao vivo em paralelo por UDP/QUIC 45891 e TCP/TLS 45892, priorizando mesma sub-rede `/24`)
+  2. **P2P Direto** (UDP hole punching com janela real de `3,5 s` antes de recorrer ao relay)
+  3. **Relay Cloudflare 443** apenas como último recurso, em **perfil econômico (`720p30`, `1,5 Mbps`)** com faixa de aviso clara e limites documentados em [`docs/CLOUDFLARE_LIMITS.md`](./docs/CLOUDFLARE_LIMITS.md).
+- Adicionado botão **"Forçar Direta"** na barra do Viewer e na tela de erro (mostra diagnóstico detalhado quando os PCs estão em sub-redes distintas, ex.: `192.168.1.x` vs `192.168.0.x`), além de **sonda automática em segundo plano** a cada `12 s` para migrar de Relay → LAN assim que a rota direta ficar acessível.
+
+### Corrigido (Prioridade 2 — Imagem Nítida, Stride/Chroma H.264, DPI e Escala)
+- **Corrigido bug da faixa verde no topo, listras coloridas e texto fantasma (`crates/kaze-codec/src/h264_mf.rs`):**
+  - `MfH264Decoder` agora lê `IMF2DBuffer::Lock2D`, `MF_MT_DEFAULT_STRIDE` e `MF_MT_FRAME_SIZE` (altura alinhada em macrobloco H.264, ex.: `1080 → 1088` e `1366 → 1376`), usando `nv12_to_bgra_strided` sem deslocar o plano UV.
+  - `MfH264Encoder` também respeita `in_stride` / `in_plane_h` reais via `bgra_to_nv12_strided_into`.
+  - **Proteção contra corrupção H.264 (`kaze-host` + `LatestVideoRxMailbox`):** jamais envia ou entrega P-frames órfãos após descarte; aguarda/solicita IDR limpo (`RequestKeyframe`) mantendo fila zero-lag (máx. 4 frames, flush imediato em novo IDR).
+  - Downscale BGRA atualizado de nearest-neighbor para **filtro bilinear 2×2** com dimensões pares.
+- **DPI Awareness & Escala (`kaze-host` + `kaze-viewer`):**
+  - `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)` ativado em ambos os binários (elimina corte/zoom em escala 125%/150% do Windows).
+  - Modos de escala no Viewer: **Ajustar à janela (letterbox preservando proporção — padrão)**, **100% (1:1 com rolagem por setas)** e **Tela cheia (`F11`)**.
+  - `SetStretchBltMode(hdc, HALFTONE)` para texto nítido + mapeamento exato de mouse sobre o retângulo de vídeo real (`map_mouse_to_host`).
+
+### Melhorado (Prioridade 3 — Desempenho & Telemetria)
+- Perfil adaptativo por rota no `kaze-host`: **LAN Direta (`10–16 Mbps`, 60 FPS)** vs **P2P (`5–8 Mbps`)** vs **Relay (`1,5 Mbps`, 720p30)**.
+- Barra e HUD do Viewer exibindo **rota colorida**, **resolução**, **FPS**, **latência (ms)**, **bitrate (Mbps)** e **codec/encoder**.
+
+---
+
 ## [1.0.2] - 2026-12-15
 
 ### Corrigido & Melhorado (Fases 0, 1, 2 e 3 — Caminho Principal + Relay 443 + UI Limpa)

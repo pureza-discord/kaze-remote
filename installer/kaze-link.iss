@@ -3,7 +3,7 @@
 ; upgrade preservando %APPDATA%\KazeLink, modo silencioso (/VERYSILENT) e desinstalacao limpa.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.2"
+  #define MyAppVersion "1.0.3"
 #endif
 
 #define MyAppName "Kaze Link"

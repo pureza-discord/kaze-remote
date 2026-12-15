@@ -6,7 +6,7 @@
 //! - Keyframes / Vídeo grande: Unidirectional QUIC streams efêmeros
 //! - Controle / Permissões: Bidirectional QUIC stream
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,16 +71,18 @@ pub struct ReceivedVideoFrame {
 
 #[derive(Default)]
 struct VideoRxState {
-    pending_keyframe: Option<ReceivedVideoFrame>,
-    latest_frame: Option<ReceivedVideoFrame>,
+    queue: VecDeque<ReceivedVideoFrame>,
     last_delivered_id: u64,
     last_keyframe_id: u64,
     delivered_any_keyframe: bool,
+    awaiting_keyframe: bool,
+    keyframe_needed: bool,
 }
 
-/// Mailbox de recepção zero-queue consciente de keyframes IDR.
-/// Preserva o próximo keyframe não consumido caso P-frames cheguem fora de ordem ou antes do decode,
-/// descartando frames intermediários antigos sem acumular fila.
+/// Mailbox de recepção de baixa latência e integridade H.264/Delta-Tile.
+/// - Sempre que chega um novo keyframe (IDR), descarta imediatamente todos os frames anteriores (zero fila acumulada).
+/// - Nunca descarta um P-frame intermediário isolado deixando o próximo P-frame corromper a imagem:
+///   se o decoder atrasar (> 4 frames), esvazia a fila, aguarda o próximo IDR e sinaliza `take_keyframe_needed()`.
 pub struct LatestVideoRxMailbox {
     state: std::sync::Mutex<VideoRxState>,
     dropped: std::sync::atomic::AtomicU64,
@@ -107,44 +109,63 @@ impl LatestVideoRxMailbox {
                 self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
-            if st.pending_keyframe.is_some() {
-                self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            // Keyframe novo descarta apenas frames antigos (<= kf.frame_id) e se posiciona antes dos mais novos (> kf.frame_id)
             let kf_id = vf.frame_id;
-            st.pending_keyframe = Some(vf);
-            if st.latest_frame.as_ref().is_some_and(|l| l.frame_id <= kf_id) {
-                st.latest_frame = None;
-                self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let before = st.queue.len();
+            st.queue.retain(|f| f.frame_id > kf_id);
+            let removed = (before - st.queue.len()) as u64;
+            if removed > 0 {
+                self.dropped.fetch_add(removed, std::sync::atomic::Ordering::Relaxed);
             }
-        } else {
-            if vf.frame_id <= st.last_delivered_id {
-                self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return;
-            }
-            if st.pending_keyframe.as_ref().is_some_and(|kf| vf.frame_id <= kf.frame_id) {
-                self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return;
-            }
-            if st.latest_frame.is_some() {
-                self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            st.latest_frame = Some(vf);
+            st.awaiting_keyframe = false;
+            st.keyframe_needed = false;
+            st.queue.push_front(vf);
+            return;
         }
+
+        if vf.frame_id <= st.last_delivered_id {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        // Se estamos aguardando um keyframe para recuperar integridade, ignora P-frames órfãos
+        if st.awaiting_keyframe {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        // Se um P-frame chegou antes ou com ID menor/igual ao último da fila, ignora fora de ordem
+        if st.queue.back().is_some_and(|b| vf.frame_id <= b.frame_id) {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        // Limite estrito de fila (máx 4 frames): se lotar, limpa e pede keyframe imediato ao host
+        if st.queue.len() >= 4 {
+            let prev = st.queue.len() as u64 + 1;
+            st.queue.clear();
+            self.dropped.fetch_add(prev, std::sync::atomic::Ordering::Relaxed);
+            st.awaiting_keyframe = true;
+            st.keyframe_needed = true;
+            return;
+        }
+        st.queue.push_back(vf);
     }
 
     pub fn take_latest(&self) -> Option<ReceivedVideoFrame> {
         let mut st = self.state.lock().unwrap();
-        if let Some(kf) = st.pending_keyframe.take() {
+        let f = st.queue.pop_front()?;
+        if f.keyframe {
             st.delivered_any_keyframe = true;
-            st.last_keyframe_id = st.last_keyframe_id.max(kf.frame_id);
-            st.last_delivered_id = st.last_delivered_id.max(kf.frame_id);
-            Some(kf)
-        } else if let Some(f) = st.latest_frame.take() {
-            st.last_delivered_id = st.last_delivered_id.max(f.frame_id);
-            Some(f)
-        } else {
-            None
+            st.last_keyframe_id = st.last_keyframe_id.max(f.frame_id);
         }
+        st.last_delivered_id = st.last_delivered_id.max(f.frame_id);
+        Some(f)
+    }
+
+    /// Retorna `true` (uma vez) quando um overflow exigiu descartar P-frames e o viewer deve pedir IDR ao host.
+    pub fn take_keyframe_needed(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let v = st.keyframe_needed;
+        st.keyframe_needed = false;
+        v
     }
 
     pub fn dropped_count(&self) -> u64 {
@@ -764,14 +785,27 @@ mod tests {
         let second = mb.take_latest().unwrap();
         assert_eq!(second.frame_id, 2);
 
-        // 2) Keyframe #10 seguido de P-frames #11, #12, #13 -> entrega #10 e depois #13 (descarta #11 e #12)
+        // 2) Keyframe #10 seguido de P-frames #11, #12, #13 -> entrega em ordem contígua (sem corromper cadeia H.264!)
         mb.push_latest(mk(10, true));
         mb.push_latest(mk(11, false));
         mb.push_latest(mk(12, false));
         mb.push_latest(mk(13, false));
         assert_eq!(mb.take_latest().unwrap().frame_id, 10);
+        assert_eq!(mb.take_latest().unwrap().frame_id, 11);
+        assert_eq!(mb.take_latest().unwrap().frame_id, 12);
         assert_eq!(mb.take_latest().unwrap().frame_id, 13);
         assert!(mb.take_latest().is_none());
-        assert_eq!(mb.dropped_count(), 2);
+
+        // 3) Overflow (> 4 frames acumulados) limpa fila e sinaliza pedido de novo keyframe IDR
+        mb.push_latest(mk(20, true));
+        mb.push_latest(mk(21, false));
+        mb.push_latest(mk(22, false));
+        mb.push_latest(mk(23, false));
+        mb.push_latest(mk(24, false)); // 5o item -> overflow controlado
+        assert!(mb.take_keyframe_needed());
+        assert!(mb.take_latest().is_none());
+        // Próximo IDR #30 recupera instantaneamente
+        mb.push_latest(mk(30, true));
+        assert_eq!(mb.take_latest().unwrap().frame_id, 30);
     }
 }

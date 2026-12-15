@@ -7,15 +7,15 @@ use std::ptr;
 use thiserror::Error;
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-    IMFTransform, METransformHaveOutput, METransformNeedInput, MFCreateMediaType,
+    ICodecAPI, IMF2DBuffer, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
+    IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFStartup, MFTEnumEx,
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MF_EVENT_FLAG_NO_WAIT,
     MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
     MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
@@ -53,17 +53,26 @@ fn clamp_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// Converte BGRA8 (stride = width * 4) para NV12 em passagem única 2x2 escrevendo direto em `dst`.
-pub fn bgra_to_nv12_into(bgra: &[u8], width: u32, height: u32, dst: &mut [u8]) {
+/// Converte BGRA8 (stride = width * 4) para NV12 em passagem única 2x2 respeitando `dst_stride` e `uv_offset`.
+pub fn bgra_to_nv12_strided_into(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    dst_stride: usize,
+    uv_offset: usize,
+    dst: &mut [u8],
+) {
     let w = (width & !1) as usize;
     let h = (height & !1) as usize;
-    let y_plane = w * h;
-    let total = y_plane + y_plane / 2;
-    if dst.len() < total {
+    if w == 0 || h == 0 || dst_stride < w {
+        return;
+    }
+    let min_end = uv_offset + ((h / 2) * dst_stride);
+    if dst.len() < min_end {
         return;
     }
 
-    let (y_buf, uv_buf) = dst[..total].split_at_mut(y_plane);
+    let (y_buf, uv_buf) = dst.split_at_mut(uv_offset);
     let src_stride = (width * 4) as usize;
     let row_bytes = w * 4;
 
@@ -73,12 +82,13 @@ pub fn bgra_to_nv12_into(bgra: &[u8], width: u32, height: u32, dst: &mut [u8]) {
         let src0 = &bgra[sy0..sy0 + row_bytes];
         let src1 = &bgra[sy1..sy1 + row_bytes];
 
-        let dy0 = pair_row * 2 * w;
-        let dy1 = dy0 + w;
+        let dy0 = pair_row * 2 * dst_stride;
+        let dy1 = dy0 + dst_stride;
         let (y_head, _) = y_buf.split_at_mut(dy1 + w);
-        let (y0_part, y1_row) = y_head[dy0..].split_at_mut(w);
+        let (y0_part, y1_row) = y_head[dy0..].split_at_mut(dst_stride);
         let y0_row = &mut y0_part[..w];
-        let uv_row = &mut uv_buf[pair_row * w..pair_row * w + w];
+        let y1_row = &mut y1_row[..w];
+        let uv_row = &mut uv_buf[pair_row * dst_stride..pair_row * dst_stride + w];
 
         for (pair_col, ((p0, p1), uv)) in src0
             .chunks_exact(8)
@@ -117,6 +127,13 @@ pub fn bgra_to_nv12_into(bgra: &[u8], width: u32, height: u32, dst: &mut [u8]) {
     }
 }
 
+/// Converte BGRA8 (stride = width * 4) para NV12 compacto em passagem única 2x2.
+pub fn bgra_to_nv12_into(bgra: &[u8], width: u32, height: u32, dst: &mut [u8]) {
+    let w = (width & !1) as usize;
+    let h = (height & !1) as usize;
+    bgra_to_nv12_strided_into(bgra, width, height, w, w * h, dst);
+}
+
 /// Wrapper que ajusta `nv12_out` e converte BGRA8 para NV12.
 pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32, nv12_out: &mut Vec<u8>) {
     let w = (width & !1) as usize;
@@ -126,23 +143,44 @@ pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32, nv12_out: &mut Vec<u8>
     bgra_to_nv12_into(bgra, width, height, nv12_out);
 }
 
-/// Converte NV12 para BGRA8 em blocos 2x2 compartilhando termos de croma UV.
-pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32, bgra_out: &mut Vec<u8>) {
-    let w = (width & !1) as usize;
-    let h = (height & !1) as usize;
-    let y_plane = w * h;
-    if nv12.len() < y_plane + y_plane / 2 {
+#[inline]
+fn unpack_u64(v: u64) -> (u32, u32) {
+    ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
+}
+
+/// Converte NV12 com `y_stride` e `uv_offset` explícitos para BGRA8 (`vis_w x vis_h`).
+/// Corrige totalmente alinhamento de macrobloco H.264 (ex.: 1080 -> 1088, 1366 -> 1376),
+/// eliminando faixa verde no topo, deslocamento de croma UV e texto fantasma.
+pub fn nv12_to_bgra_strided(
+    nv12: &[u8],
+    y_stride: usize,
+    uv_offset: usize,
+    vis_w: u32,
+    vis_h: u32,
+    bgra_out: &mut Vec<u8>,
+) {
+    let w = (vis_w & !1) as usize;
+    let h = (vis_h & !1) as usize;
+    if w == 0 || h == 0 || y_stride < w {
         return;
     }
-    bgra_out.resize(width as usize * height as usize * 4, 255);
-    let (y_buf, uv_buf) = nv12.split_at(y_plane);
-    let dst_stride = (width * 4) as usize;
+    let min_y_end = (h - 1) * y_stride + w;
+    let min_uv_end = uv_offset + ((h / 2) - 1) * y_stride + w;
+    if nv12.len() < min_y_end || nv12.len() < min_uv_end {
+        return;
+    }
+
+    bgra_out.resize(vis_w as usize * vis_h as usize * 4, 255);
+    let dst_stride = (vis_w * 4) as usize;
     let row_bytes = w * 4;
 
     for pair_row in 0..(h / 2) {
-        let y0_row = &y_buf[pair_row * 2 * w..pair_row * 2 * w + w];
-        let y1_row = &y_buf[(pair_row * 2 + 1) * w..(pair_row * 2 + 2) * w];
-        let uv_row = &uv_buf[pair_row * w..pair_row * w + w];
+        let y0_start = (pair_row * 2) * y_stride;
+        let y1_start = (pair_row * 2 + 1) * y_stride;
+        let uv_start = uv_offset + pair_row * y_stride;
+        let y0_row = &nv12[y0_start..y0_start + w];
+        let y1_row = &nv12[y1_start..y1_start + w];
+        let uv_row = &nv12[uv_start..uv_start + w];
 
         let dy0 = pair_row * 2 * dst_stride;
         let dy1 = dy0 + dst_stride;
@@ -188,6 +226,13 @@ pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32, bgra_out: &mut Vec<u8>
             d1[7] = 255;
         }
     }
+}
+
+/// Converte NV12 compacto (`stride == width`, `uv_offset == width * height`) para BGRA8.
+pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32, bgra_out: &mut Vec<u8>) {
+    let w = (width & !1) as usize;
+    let h = (height & !1) as usize;
+    nv12_to_bgra_strided(nv12, w, w * h, width, height, bgra_out);
 }
 
 fn enum_mfts(
@@ -281,12 +326,17 @@ fn create_nv12_sample_direct(
     bgra: &[u8],
     width: u32,
     height: u32,
+    in_stride: usize,
+    in_plane_h: usize,
     sample_time_100ns: i64,
     duration_100ns: i64,
 ) -> Result<IMFSample, MfError> {
     let w = (width & !1) as usize;
     let h = (height & !1) as usize;
-    let total = w * h * 3 / 2;
+    let stride = in_stride.max(w);
+    let plane_h = in_plane_h.max(h);
+    let uv_offset = stride * plane_h;
+    let total = uv_offset + stride * (plane_h / 2);
     unsafe {
         let sample = MFCreateSample().map_err(|e| MfError::Api(format!("MFCreateSample: {e}")))?;
         let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(total as u32)
@@ -296,7 +346,10 @@ fn create_nv12_sample_direct(
             .Lock(&mut dst_ptr, None, None)
             .map_err(|e| MfError::Api(format!("Buffer::Lock: {e}")))?;
         let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, total);
-        bgra_to_nv12_into(bgra, width, height, dst_slice);
+        if stride != w || plane_h != h {
+            dst_slice.fill(128);
+        }
+        bgra_to_nv12_strided_into(bgra, width, height, stride, uv_offset, dst_slice);
         buffer
             .Unlock()
             .map_err(|e| MfError::Api(format!("Buffer::Unlock: {e}")))?;
@@ -364,6 +417,8 @@ pub struct MfH264Encoder {
     name: String,
     width: u32,
     height: u32,
+    in_stride: usize,
+    in_plane_h: usize,
     fps: u32,
     bitrate_bps: u32,
     frame_idx: u64,
@@ -504,8 +559,29 @@ impl MfH264Encoder {
             in_type
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| MfError::Api(format!("in interlace: {e}")))?;
+            let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| MfError::Api(format!("SetInputType: {e}")))?;
+
+            let mut in_stride = width as usize;
+            let mut in_plane_h = height as usize;
+            if let Ok(cur_in) = mft.GetInputCurrentType(0) {
+                if let Ok(sz) = cur_in.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    let (bw, bh) = unpack_u64(sz);
+                    if bw >= width {
+                        in_stride = bw as usize;
+                    }
+                    if bh >= height {
+                        in_plane_h = bh as usize;
+                    }
+                }
+                if let Ok(raw_st) = cur_in.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
+                    let s = (raw_st as i32).unsigned_abs() as usize;
+                    if s >= width as usize {
+                        in_stride = s;
+                    }
+                }
+            }
 
             let _ = mft.ProcessMessage(
                 windows::Win32::Media::MediaFoundation::MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -526,6 +602,8 @@ impl MfH264Encoder {
                 name: name.to_string(),
                 width,
                 height,
+                in_stride,
+                in_plane_h,
                 fps,
                 bitrate_bps,
                 frame_idx: 0,
@@ -575,8 +653,15 @@ impl MfH264Encoder {
                 }
             }
 
-            let in_sample =
-                create_nv12_sample_direct(bgra, self.width, self.height, ts_100ns, dur_100ns)?;
+            let in_sample = create_nv12_sample_direct(
+                bgra,
+                self.width,
+                self.height,
+                self.in_stride,
+                self.in_plane_h,
+                ts_100ns,
+                dur_100ns,
+            )?;
 
             if self.is_async {
                 let ev_gen = self
@@ -751,12 +836,61 @@ impl MfH264Encoder {
     }
 }
 
-/// Decoder H.264 Media Foundation devolvendo frames BGRA8.
+/// Lê um IMFSample NV12 respeitando `IMF2DBuffer::Lock2D` (pitch real do decoder/GPU).
+fn read_nv12_sample_with_layout(
+    sample: &IMFSample,
+    default_stride: usize,
+    default_plane_h: usize,
+    vis_w: u32,
+    vis_h: u32,
+) -> Result<(Vec<u8>, usize, usize), MfError> {
+    unsafe {
+        if let Ok(buf) = sample.GetBufferByIndex(0) {
+            if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
+                let mut scanline0 = ptr::null_mut();
+                let mut pitch = 0i32;
+                if buf2d.Lock2D(&mut scanline0, &mut pitch).is_ok() && !scanline0.is_null() {
+                    let stride = pitch.unsigned_abs() as usize;
+                    let contig_len = buf2d.GetContiguousLength().unwrap_or(0);
+                    let min_h = default_plane_h.max(vis_h as usize);
+                    // Verifica quantas linhas cabem no buffer total
+                    let inferred_h = if stride > 0 && contig_len as usize >= stride * min_h * 3 / 2 {
+                        // Mantém default_plane_h vindo de MF_MT_FRAME_SIZE quando válido
+                        default_plane_h.max(vis_h as usize)
+                    } else {
+                        vis_h as usize
+                    };
+                    let total_bytes = stride * inferred_h * 3 / 2;
+                    let slice = std::slice::from_raw_parts(scanline0, total_bytes);
+                    let data = slice.to_vec();
+                    let _ = buf2d.Unlock2D();
+                    return Ok((data, stride, stride * inferred_h));
+                }
+            }
+        }
+        let data = read_sample_bytes(sample)?;
+        let stride = default_stride.max((vis_w & !1) as usize);
+        let plane_h = if stride > 0 && data.len() >= stride * default_plane_h * 3 / 2 {
+            default_plane_h
+        } else if stride > 0 && data.len() >= stride * ((vis_h as usize + 15) & !15) * 3 / 2 {
+            (vis_h as usize + 15) & !15
+        } else if stride > 0 && data.len() >= stride * (vis_h as usize) * 3 / 2 {
+            (data.len() * 2) / (3 * stride)
+        } else {
+            vis_h as usize
+        };
+        Ok((data, stride, stride * plane_h))
+    }
+}
+
+/// Decoder H.264 Media Foundation devolvendo frames BGRA8 com leitura real de stride/plane_h.
 pub struct MfH264Decoder {
     mft: IMFTransform,
     name: String,
     width: u32,
     height: u32,
+    out_stride: usize,
+    out_plane_h: usize,
     bgra_scratch: Vec<u8>,
     frame_idx: u64,
 }
@@ -777,6 +911,31 @@ impl MfH264Decoder {
             }
         }
         Err(MfError::NoTransform)
+    }
+
+    fn query_output_layout(mft: &IMFTransform, fallback_w: u32, fallback_h: u32) -> (usize, usize) {
+        unsafe {
+            let mut stride = (fallback_w & !1) as usize;
+            let mut plane_h = (fallback_h & !1) as usize;
+            if let Ok(out_t) = mft.GetOutputCurrentType(0) {
+                if let Ok(sz) = out_t.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    let (bw, bh) = unpack_u64(sz);
+                    if bw >= fallback_w {
+                        stride = bw as usize;
+                    }
+                    if bh >= fallback_h {
+                        plane_h = bh as usize;
+                    }
+                }
+                if let Ok(raw_stride) = out_t.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
+                    let s = (raw_stride as i32).unsigned_abs() as usize;
+                    if s >= fallback_w as usize {
+                        stride = s;
+                    }
+                }
+            }
+            (stride, plane_h)
+        }
     }
 
     fn init_from_activate(
@@ -810,7 +969,6 @@ impl MfH264Decoder {
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| MfError::Api(format!("dec SetInputType: {e}")))?;
 
-            // Seleciona NV12 na saída
             let mut idx = 0u32;
             while let Ok(avail) = mft.GetOutputAvailableType(0, idx) {
                 if avail.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
@@ -819,6 +977,8 @@ impl MfH264Decoder {
                 }
                 idx += 1;
             }
+
+            let (out_stride, out_plane_h) = Self::query_output_layout(&mft, width.max(2), height.max(2));
 
             let _ = mft.ProcessMessage(
                 windows::Win32::Media::MediaFoundation::MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -834,6 +994,8 @@ impl MfH264Decoder {
                 name: name.to_string(),
                 width: width.max(2),
                 height: height.max(2),
+                out_stride,
+                out_plane_h,
                 bgra_scratch: Vec::with_capacity((width * height * 4) as usize),
                 frame_idx: 0,
             })
@@ -860,7 +1022,7 @@ impl MfH264Decoder {
                 .ProcessInput(0, &sample, 0)
                 .map_err(|e| MfError::Api(format!("dec ProcessInput: {e}")))?;
 
-            let mut latest_nv12: Option<Vec<u8>> = None;
+            let mut latest_nv12: Option<(Vec<u8>, usize, usize)> = None;
             for _ in 0..8 {
                 let info = self
                     .mft
@@ -871,7 +1033,11 @@ impl MfH264Decoder {
                     None
                 } else {
                     let s = MFCreateSample().map_err(|e| MfError::Api(format!("dec s: {e}")))?;
-                    let b = MFCreateMemoryBuffer(info.cbSize.max(self.width * self.height * 2))
+                    let alloc_sz = info
+                        .cbSize
+                        .max(((self.out_stride.max(self.width as usize) * self.out_plane_h.max(self.height as usize) * 3) / 2) as u32)
+                        .max(self.width * self.height * 2);
+                    let b = MFCreateMemoryBuffer(alloc_sz)
                         .map_err(|e| MfError::Api(format!("dec b: {e}")))?;
                     let _ = s.AddBuffer(&b);
                     Some(s)
@@ -890,7 +1056,13 @@ impl MfH264Decoder {
                         let _ =
                             std::mem::ManuallyDrop::into_inner(ptr::read(&out_buf[0].pEvents));
                         if let Some(s) = taken {
-                            latest_nv12 = Some(read_sample_bytes(&s)?);
+                            latest_nv12 = Some(read_nv12_sample_with_layout(
+                                &s,
+                                self.out_stride,
+                                self.out_plane_h,
+                                self.width,
+                                self.height,
+                            )?);
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -906,6 +1078,9 @@ impl MfH264Decoder {
                             }
                             idx += 1;
                         }
+                        let (st, ph) = Self::query_output_layout(&self.mft, self.width, self.height);
+                        self.out_stride = st;
+                        self.out_plane_h = ph;
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
                         let _ =
@@ -924,8 +1099,8 @@ impl MfH264Decoder {
                 }
             }
 
-            if let Some(nv12) = latest_nv12 {
-                nv12_to_bgra(&nv12, self.width, self.height, &mut self.bgra_scratch);
+            if let Some((nv12, stride, uv_off)) = latest_nv12 {
+                nv12_to_bgra_strided(&nv12, stride, uv_off, self.width, self.height, &mut self.bgra_scratch);
                 Ok(Some(&self.bgra_scratch))
             } else {
                 Ok(None)

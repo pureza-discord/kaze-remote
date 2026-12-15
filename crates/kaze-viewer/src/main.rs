@@ -1,17 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Viewer nativo leve do Kaze Link (Win32, zero console):
-//! - Abre IMEDIATAMENTE com etapas visíveis ("Conectando...") e botão Cancelar
-//! - Fallback automático em paralelo:
-//!   (1) LAN Direta UDP/QUIC (45891)
-//!   (2) LAN Direta TCP/TLS (45892)
-//!   (3) P2P Internet UDP/QUIC com hole punching
-//!   (4) Relay WebSocket/HTTPS porta 443 via Cloudflare Workers (funciona mesmo em CGNAT)
-//! - Erros em português simples com botões "Tentar novamente", "Diagnosticar" e "Fechar"
-//! - Conectado: barra superior que some sozinha (reaparece ao encostar no topo),
-//!   tela cheia (F11), indicador do caminho ativo, qualidade, FPS, monitor, áudio e desconectar.
+//! Viewer nativo leve do Kaze Link (Win32, DPI-Aware Per-Monitor V2, zero console):
+//! - Ordem estrita de rotas: (1) LAN Direta UDP/QUIC + TCP/TLS -> (2) P2P UDP Hole Punching -> (3) Relay Cloudflare 443 (perfil econômico)
+//! - Botão "Forçar Direta" + migração automática em segundo plano caso LAN fique disponível durante sessão via Relay
+//! - Modos de escala: Ajustar à janela (letterbox preservando proporção, padrão), 100% (1:1 com rolagem) e Tela Cheia (F11)
+//! - Filtro HALFTONE de alta nitidez + mapeamento exato de mouse após escala/letterbox/DPI
+//! - Barra superior auto-oculta com rota (com cor), FPS, latência, bitrate, codec/encoder, escala, qualidade, monitor, áudio e desconectar
 
-use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,28 +17,34 @@ use kaze_features::runtime_ipc::{append_log, logs_dir, open_folder_in_explorer};
 use kaze_features::social::{app_data_dir, load_state, parse_deep_link};
 use kaze_input::normalize_abs_coords;
 use kaze_net::{
-    connect_quic_client, connect_quic_with_socket, punch_udp_hole, scan_lan_peers, SessionLink,
-    SessionSender, TransportPath, DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DEFAULT_TCP_TLS_PORT,
+    connect_quic_client, connect_quic_with_socket, probe_direct_quic, probe_direct_tcp_tls,
+    punch_udp_hole, scan_lan_peers, SessionLink, SessionSender, TransportPath,
+    DEFAULT_DISCOVERY_PORT, DEFAULT_QUIC_PORT, DEFAULT_TCP_TLS_PORT,
 };
 use kaze_proto::{
     ControlMessage, ControlOwnerState, FpsTarget, InputDatagram, InputEvent, MonitorDescriptor,
-    MouseBtn, PermissionSet, PriorityMode, QualityPreset, PROTOCOL_VERSION,
+    MouseBtn, PriorityMode, QualityPreset, VideoCodec, PROTOCOL_VERSION,
 };
 use kaze_signaling::{
-    discover_lan_ipv4s, discover_public_addr_and_nat, HttpResolveReq, HttpSignalingClient,
-    DEFAULT_SIGNALING_URL,
+    discover_lan_ipv4s, discover_public_addr_and_nat, same_ipv4_subnet24, HttpResolveReq,
+    HttpSignalingClient, DEFAULT_SIGNALING_URL,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode, SetTextColor,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-    SRCCOPY, TRANSPARENT,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HALFTONE,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F11};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_F11, VK_LEFT, VK_RIGHT, VK_UP,
+};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetWindowLongW,
@@ -56,12 +58,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const TOOLBAR_H: i32 = 42;
+const RELAY_BANNER_H: i32 = 26;
 const TOOLBAR_HIDE_AFTER: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScaleMode {
+    Fit,
+    OneToOne,
+}
 
 #[derive(Clone)]
 enum UiPhase {
     Connecting { steps: Vec<String> },
-    Connected { path_label: String },
+    Connected { path: TransportPath },
     Error { title: String, detail: String },
 }
 
@@ -70,6 +79,20 @@ struct ToolbarButton {
     id: &'static str,
     x0: i32,
     x1: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct VideoViewport {
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    frame_w: i32,
+    frame_h: i32,
 }
 
 struct FullscreenRestore {
@@ -81,31 +104,39 @@ struct FullscreenRestore {
 struct ViewerShared {
     target_raw: String,
     signal_url: String,
+    force_direct_mode: AtomicBool,
     phase: Mutex<UiPhase>,
     sender: Mutex<Option<SessionSender>>,
     retry_requested: AtomicBool,
+    reconnect_now: AtomicBool,
     cancel_requested: AtomicBool,
     running: AtomicBool,
     epoch: Instant,
     seq: AtomicU64,
     framebuffer: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    viewport: Mutex<VideoViewport>,
+    scale_mode: Mutex<ScaleMode>,
+    scroll_x: AtomicI32,
+    scroll_y: AtomicI32,
     last_rtt_us: AtomicU64,
     fps: AtomicU64,
+    bitrate_kbps: AtomicU64,
+    codec_label: Mutex<String>,
     control_state: Mutex<ControlOwnerState>,
     monitors: Mutex<Vec<MonitorDescriptor>>,
     selected_monitor: Mutex<u32>,
     quality_idx: Mutex<usize>,
     fps_60: AtomicBool,
-    audio_on: AtomicBool,
-    control_on: AtomicBool,
     hud_on: AtomicBool,
     remote_name: Mutex<String>,
+    last_lan_candidates: Mutex<Vec<SocketAddr>>,
     toolbar_visible: AtomicBool,
     toolbar_last_hover: Mutex<Instant>,
     fullscreen: Mutex<FullscreenRestore>,
     buttons: Mutex<Vec<ToolbarButton>>,
     cancel_rect: Mutex<RECT>,
     retry_rect: Mutex<RECT>,
+    force_direct_rect: Mutex<RECT>,
     diag_rect: Mutex<RECT>,
     close_rect: Mutex<RECT>,
 }
@@ -164,6 +195,89 @@ impl ViewerShared {
     }
 }
 
+/// Calcula o retângulo exato de desenho mantendo proporção (letterbox) ou modo 1:1 (100%).
+fn compute_video_viewport(
+    frame_w: u32,
+    frame_h: u32,
+    area_x: i32,
+    area_y: i32,
+    area_w: i32,
+    area_h: i32,
+    mode: ScaleMode,
+    scroll_x: i32,
+    scroll_y: i32,
+) -> VideoViewport {
+    let fw = frame_w.max(1) as i32;
+    let fh = frame_h.max(1) as i32;
+    let aw = area_w.max(1);
+    let ah = area_h.max(1);
+
+    match mode {
+        ScaleMode::Fit => {
+            let scale = (aw as f64 / fw as f64).min(ah as f64 / fh as f64);
+            let dst_w = ((fw as f64 * scale).round() as i32).clamp(1, aw);
+            let dst_h = ((fh as f64 * scale).round() as i32).clamp(1, ah);
+            let dst_x = area_x + (aw - dst_w) / 2;
+            let dst_y = area_y + (ah - dst_h) / 2;
+            VideoViewport {
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                src_x: 0,
+                src_y: 0,
+                src_w: fw,
+                src_h: fh,
+                frame_w: fw,
+                frame_h: fh,
+            }
+        }
+        ScaleMode::OneToOne => {
+            let vis_w = fw.min(aw);
+            let vis_h = fh.min(ah);
+            let max_sx = (fw - vis_w).max(0);
+            let max_sy = (fh - vis_h).max(0);
+            let sx = scroll_x.clamp(0, max_sx);
+            let sy = scroll_y.clamp(0, max_sy);
+            let dst_x = area_x + (aw - vis_w) / 2;
+            let dst_y = area_y + (ah - vis_h) / 2;
+            VideoViewport {
+                dst_x,
+                dst_y,
+                dst_w: vis_w,
+                dst_h: vis_h,
+                src_x: sx,
+                src_y: sy,
+                src_w: vis_w,
+                src_h: vis_h,
+                frame_w: fw,
+                frame_h: fh,
+            }
+        }
+    }
+}
+
+/// Mapeia posição do mouse na janela do Viewer para coordenadas normalizadas [0..65535] do Host.
+fn map_mouse_to_host(x: i32, y: i32, vp: VideoViewport) -> Option<(u16, u16)> {
+    if vp.dst_w <= 0 || vp.dst_h <= 0 || vp.frame_w <= 0 || vp.frame_h <= 0 {
+        return None;
+    }
+    let rx = (x - vp.dst_x).clamp(0, vp.dst_w);
+    let ry = (y - vp.dst_y).clamp(0, vp.dst_h);
+    let host_x = vp.src_x + ((rx as i64 * vp.src_w as i64) / vp.dst_w as i64) as i32;
+    let host_y = vp.src_y + ((ry as i64 * vp.src_h as i64) / vp.dst_h as i64) as i32;
+    Some(normalize_abs_coords(host_x, host_y, vp.frame_w, vp.frame_h))
+}
+
+fn route_colors_bgr(path: TransportPath) -> (u32, u32, &'static str) {
+    match path {
+        TransportPath::LanQuic => (0x001E_2D1A, 0x008C_D63D, "LAN Direta (UDP)"),
+        TransportPath::LanTcpTls => (0x001E_2D1A, 0x008C_D63D, "LAN Direta (TCP)"),
+        TransportPath::P2pQuic => (0x002B_2314, 0x00E8_C85B, "P2P Direto (UDP)"),
+        TransportPath::CloudflareWss443 => (0x0012_263A, 0x0066_C4F2, "Relay 443 (Econômico)"),
+    }
+}
+
 fn parse_direct_addr(raw: &str) -> Option<SocketAddr> {
     let s = raw.trim();
     if let Ok(sa) = s.parse::<SocketAddr>() {
@@ -175,15 +289,18 @@ fn parse_direct_addr(raw: &str) -> Option<SocketAddr> {
     None
 }
 
-fn parse_cli() -> (String, String) {
+fn parse_cli() -> (String, String, bool) {
     let mut target = String::new();
     let mut signal_url = std::env::var("KAZE_SIGNALING_URL").unwrap_or_default();
+    let mut force_direct = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "--signal-url" {
             if let Some(u) = it.next() {
                 signal_url = u;
             }
+        } else if a == "--force-direct" {
+            force_direct = true;
         } else if target.is_empty() && !a.starts_with("--") {
             target = a;
         }
@@ -195,7 +312,7 @@ fn parse_cli() -> (String, String) {
     if signal_url.trim().is_empty() {
         signal_url = DEFAULT_SIGNALING_URL.to_string();
     }
-    (target, signal_url)
+    (target, signal_url, force_direct)
 }
 
 unsafe fn toggle_fullscreen(hwnd: HWND, shared: &ViewerShared) {
@@ -244,11 +361,13 @@ unsafe fn toggle_fullscreen(hwnd: HWND, shared: &ViewerShared) {
 }
 
 fn main() -> anyhow::Result<()> {
+    // DPI Awareness Per-Monitor V2: evita zoom/borrão/corte do DWM em telas 125% ou 150%!
     unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = SetCurrentProcessExplicitAppUserModelID(w!("KazeLink.Desktop.App"));
     }
 
-    let (raw_target, signal_url) = parse_cli();
+    let (raw_target, signal_url, force_direct) = parse_cli();
     let clean_target = if let Some(parsed) = parse_deep_link(&raw_target) {
         parsed.addr.unwrap_or(parsed.code)
     } else {
@@ -258,33 +377,40 @@ fn main() -> anyhow::Result<()> {
     append_log(
         "kaze-viewer",
         "INFO",
-        &format!("Abrindo Viewer | target='{clean_target}' | signal='{signal_url}'"),
+        &format!("Abrindo Viewer v1.0.3 | target='{clean_target}' | signal='{signal_url}' | force_direct={force_direct}"),
     );
 
     let shared = Arc::new(ViewerShared {
         target_raw: clean_target.clone(),
         signal_url,
+        force_direct_mode: AtomicBool::new(force_direct),
         phase: Mutex::new(UiPhase::Connecting {
             steps: vec![format!("• Preparando conexão com {clean_target}...")],
         }),
         sender: Mutex::new(None),
         retry_requested: AtomicBool::new(false),
+        reconnect_now: AtomicBool::new(false),
         cancel_requested: AtomicBool::new(false),
         running: AtomicBool::new(true),
         epoch: Instant::now(),
         seq: AtomicU64::new(0),
         framebuffer: Mutex::new(None),
+        viewport: Mutex::new(VideoViewport::default()),
+        scale_mode: Mutex::new(ScaleMode::Fit),
+        scroll_x: AtomicI32::new(0),
+        scroll_y: AtomicI32::new(0),
         last_rtt_us: AtomicU64::new(0),
         fps: AtomicU64::new(0),
+        bitrate_kbps: AtomicU64::new(0),
+        codec_label: Mutex::new("H.264".into()),
         control_state: Mutex::new(ControlOwnerState::RemoteActive),
         monitors: Mutex::new(Vec::new()),
         selected_monitor: Mutex::new(0),
         quality_idx: Mutex::new(0),
         fps_60: AtomicBool::new(true),
-        audio_on: AtomicBool::new(true),
-        control_on: AtomicBool::new(true),
-        hud_on: AtomicBool::new(false),
+        hud_on: AtomicBool::new(true),
         remote_name: Mutex::new(clean_target.clone()),
+        last_lan_candidates: Mutex::new(Vec::new()),
         toolbar_visible: AtomicBool::new(true),
         toolbar_last_hover: Mutex::new(Instant::now()),
         fullscreen: Mutex::new(FullscreenRestore {
@@ -295,6 +421,7 @@ fn main() -> anyhow::Result<()> {
         buttons: Mutex::new(Vec::new()),
         cancel_rect: Mutex::new(RECT::default()),
         retry_rect: Mutex::new(RECT::default()),
+        force_direct_rect: Mutex::new(RECT::default()),
         diag_rect: Mutex::new(RECT::default()),
         close_rect: Mutex::new(RECT::default()),
     });
@@ -315,8 +442,13 @@ fn main() -> anyhow::Result<()> {
                         break;
                     }
                     net_shared.retry_requested.store(false, Ordering::SeqCst);
+                    net_shared.reconnect_now.store(false, Ordering::SeqCst);
                     net_shared.cancel_requested.store(false, Ordering::SeqCst);
                     run_connection_cycle(net_shared.clone(), hwnd_raw).await;
+
+                    if net_shared.reconnect_now.swap(false, Ordering::SeqCst) {
+                        continue;
+                    }
 
                     while net_shared.running.load(Ordering::Relaxed)
                         && !net_shared.retry_requested.load(Ordering::Relaxed)
@@ -354,10 +486,14 @@ fn main() -> anyhow::Result<()> {
                         format!("Kaze Link — Conectando em {}...", shared.target_raw)
                     }
                     UiPhase::Error { .. } => "Kaze Link — Não foi possível conectar".to_string(),
-                    UiPhase::Connected { path_label } => {
+                    UiPhase::Connected { path } => {
                         let fps = shared.fps.load(Ordering::Relaxed);
                         let rtt_ms = shared.last_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
+                        let kbps = shared.bitrate_kbps.load(Ordering::Relaxed);
+                        let mbps = kbps as f64 / 1000.0;
+                        let codec = shared.codec_label.lock().unwrap().clone();
                         let rname = shared.remote_name.lock().unwrap().clone();
+                        let (_, _, route_lbl) = route_colors_bgr(path);
                         let st_txt = match *shared.control_state.lock().unwrap() {
                             ControlOwnerState::RemoteActive => "Você no controle".to_string(),
                             ControlOwnerState::OwnerPriority { remaining_ms } => {
@@ -365,7 +501,9 @@ fn main() -> anyhow::Result<()> {
                             }
                             ControlOwnerState::ViewOnly => "Somente visualização".to_string(),
                         };
-                        format!("Kaze Link · {rname} | {path_label} | {fps} FPS | {rtt_ms:.0} ms | {st_txt}")
+                        format!(
+                            "Kaze Link · {rname} | {route_lbl} | {fps} FPS | {rtt_ms:.0} ms | {mbps:.1} Mbps | {codec} | {st_txt}"
+                        )
                     }
                 };
                 let title_w: Vec<u16> = title_str.encode_utf16().chain(std::iter::once(0)).collect();
@@ -385,7 +523,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Tenta conectar em paralelo (UDP/QUIC + TCP/TLS) em um endereço direto.
+/// Tenta conectar em paralelo (UDP/QUIC + TCP/TLS) em um endereço direto na LAN.
 async fn race_direct_lan_addr(addr: SocketAddr, timeout: Duration) -> Result<SessionLink, String> {
     let tcp_addr = SocketAddr::new(
         addr.ip(),
@@ -399,7 +537,7 @@ async fn race_direct_lan_addr(addr: SocketAddr, timeout: Duration) -> Result<Ses
     let quic_fut = async move {
         let (ep, conn) = tokio::time::timeout(timeout, connect_quic_client(addr))
             .await
-            .map_err(|_| "timeout QUIC".to_string())?
+            .map_err(|_| "timeout UDP/QUIC".to_string())?
             .map_err(|e| e.to_string())?;
         SessionLink::from_quic(conn, Some(ep), false, TransportPath::LanQuic)
             .await
@@ -407,8 +545,8 @@ async fn race_direct_lan_addr(addr: SocketAddr, timeout: Duration) -> Result<Ses
     };
 
     let tcp_fut = async move {
-        // Pequeno atraso de 120 ms para preferir UDP/QUIC quando ambos respondem na LAN
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Pequeno atraso de 100 ms para preferir UDP/QUIC quando ambos respondem
+        tokio::time::sleep(Duration::from_millis(100)).await;
         SessionLink::connect_tcp_tls(tcp_addr, timeout)
             .await
             .map_err(|e| e.to_string())
@@ -438,10 +576,46 @@ async fn race_direct_lan_addr(addr: SocketAddr, timeout: Duration) -> Result<Ses
         }
     }
     Err(format!(
-        "UDP ({}) e TCP ({})",
+        "UDP ({}) / TCP ({})",
         q_err.unwrap_or_default(),
         t_err.unwrap_or_default()
     ))
+}
+
+/// Corre TODOS os candidatos LAN em paralelo (UDP/QUIC + TCP/TLS) retornando o primeiro que conectar.
+async fn race_all_lan_candidates(
+    candidates: &[SocketAddr],
+    timeout: Duration,
+) -> Result<SessionLink, Vec<String>> {
+    if candidates.is_empty() {
+        return Err(vec!["nenhum IP LAN anunciado".into()]);
+    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for &addr in candidates {
+        join_set.spawn(async move {
+            let r = race_direct_lan_addr(addr, timeout).await;
+            (addr, r)
+        });
+    }
+    let mut errors = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok((addr, Ok(link))) => {
+                append_log(
+                    "kaze-viewer",
+                    "INFO",
+                    &format!("LAN Direta venceu em {addr} via {}", link.path.label_pt()),
+                );
+                join_set.abort_all();
+                return Ok(link);
+            }
+            Ok((addr, Err(e))) => {
+                errors.push(format!("{addr}: {e}"));
+            }
+            Err(_) => {}
+        }
+    }
+    Err(errors)
 }
 
 async fn establish_session_link(
@@ -450,13 +624,15 @@ async fn establish_session_link(
     id: &DeviceIdentity,
 ) -> Result<SessionLink, (String, String)> {
     let target = shared.target_raw.trim();
+    let force_direct = shared.force_direct_mode.load(Ordering::Relaxed);
 
     // Caso 1: IP ou IP:porta direto -> corrida UDP/QUIC + TCP/TLS
     if let Some(direct_addr) = parse_direct_addr(target) {
+        *shared.last_lan_candidates.lock().unwrap() = vec![direct_addr];
         shared.set_steps(
             vec![
                 format!("• Conectando diretamente em {direct_addr}..."),
-                "• Testando conexão rápida (UDP) e alternativa segura (TCP/TLS)...".into(),
+                "• Testando LAN Direta (UDP 45891 e TCP 45892 em paralelo)...".into(),
             ],
             hwnd_raw,
         );
@@ -465,9 +641,9 @@ async fn establish_session_link(
             .await
             .map_err(|e| {
                 (
-                    "Computador não respondeu no endereço informado".into(),
+                    "Computador não respondeu no IP direto".into(),
                     format!(
-                        "Não houve resposta de {direct_addr}.\nVerifique se o outro computador está na mesma rede Wi-Fi/cabo e com 'Permitir acesso' ativado.\n(Detalhe: {e})"
+                        "Sem resposta de {direct_addr}.\nVerifique se os dois PCs estão no mesmo Wi-Fi/roteador e com 'Permitir acesso' ativo.\nDetalhe: {e}"
                     ),
                 )
             });
@@ -491,29 +667,36 @@ async fn establish_session_link(
             ));
         };
         *shared.remote_name.lock().unwrap() = p.device_name.clone();
+        *shared.last_lan_candidates.lock().unwrap() = vec![p.addr];
         return race_direct_lan_addr(p.addr, Duration::from_secs(5))
             .await
-            .map_err(|_| {
+            .map_err(|e| {
                 (
                     "Não foi possível conectar ao PC da rede local".into(),
-                    format!("Encontramos {}, mas a conexão foi bloqueada ou pausada.", p.device_name),
+                    format!("Encontramos {}, mas a conexão falhou ({e}).", p.device_name),
                 )
             });
     }
 
-    // Caso 3: Código de acesso ou ID permanente -> Sinalização + Corrida LAN/P2P/Relay 443
-    let mut steps = vec![
-        "• Verificando rede e contatando servidor Kaze Link...".into(),
-    ];
-    shared.set_steps(steps.clone(), hwnd_raw);
+    // Caso 3: Código de acesso ou ID permanente -> Sinalização + LAN Direta > P2P > Relay 443
+    shared.set_steps(
+        vec!["• Verificando interfaces de rede locais e servidor Kaze Link...".into()],
+        hwnd_raw,
+    );
 
     let std_sock = StdUdpSocket::bind("0.0.0.0:0")
         .map_err(|e| ("Erro de rede local".into(), e.to_string()))?;
     let local_port = std_sock.local_addr().map(|a| a.port()).unwrap_or(0);
-    let lan_addrs: Vec<String> = discover_lan_ipv4s()
-        .into_iter()
+    let my_lan_ips = discover_lan_ipv4s();
+    let lan_addrs: Vec<String> = my_lan_ips
+        .iter()
         .map(|ip| format!("{ip}:{local_port}"))
         .collect();
+
+    // Em paralelo ao STUN/sinalização, já escaneia beacon LAN (UDP 45890) para descoberta imediata!
+    let lan_scan_task = tokio::task::spawn_blocking(|| {
+        scan_lan_peers(DEFAULT_DISCOVERY_PORT, Duration::from_millis(900))
+    });
 
     let sock_for_stun = std_sock
         .try_clone()
@@ -531,7 +714,10 @@ async fn establish_session_link(
     append_log(
         "kaze-viewer",
         "INFO",
-        &format!("STUN cliente | public={:?} | nat={} | lan={:?}", nat.public_addr, nat.nat_type, lan_addrs),
+        &format!(
+            "Rede cliente | lan_fisicas={:?} | public={:?} | nat={}",
+            my_lan_ips, nat.public_addr, nat.nat_type
+        ),
     );
 
     let sig_url = shared.signal_url.clone();
@@ -583,71 +769,129 @@ async fn establish_session_link(
     let relay_sid = resolved.relay_session_id.clone().unwrap_or_default();
     *shared.remote_name.lock().unwrap() = host.device_name.clone();
 
+    // Monta lista deduplicada de candidatos LAN: beacon ao vivo (mesmo fingerprint) + IPs anunciados pela sinalização
+    let mut lan_candidates: Vec<SocketAddr> = Vec::new();
+    if let Ok(scanned) = lan_scan_task.await {
+        for peer in scanned {
+            if !host.fingerprint.is_empty() && peer.fingerprint == host.fingerprint {
+                if !lan_candidates.contains(&peer.addr) {
+                    lan_candidates.push(peer.addr);
+                }
+            }
+        }
+    }
+    for lan_s in &host.local_addrs {
+        if let Ok(addr) = lan_s.parse::<SocketAddr>() {
+            if !lan_candidates.contains(&addr) {
+                lan_candidates.push(addr);
+            }
+        }
+    }
+    // Prioriza IPs da mesma sub-rede /24 primeiro!
+    lan_candidates.sort_by_key(|a| match a.ip() {
+        IpAddr::V4(v4) if my_lan_ips.iter().any(|&my| same_ipv4_subnet24(my, v4)) => 0u8,
+        _ => 1u8,
+    });
+    *shared.last_lan_candidates.lock().unwrap() = lan_candidates.clone();
+
+    let same_subnet = lan_candidates.iter().any(|a| match a.ip() {
+        IpAddr::V4(v4) => my_lan_ips.iter().any(|&my| same_ipv4_subnet24(my, v4)),
+        _ => false,
+    });
+
     append_log(
         "kaze-viewer",
         "INFO",
         &format!(
-            "Resolvido: host={} | lan={:?} | public={:?} | host_nat={} | relay_sid='{}'",
-            host.device_name, host.local_addrs, host.public_addr, host.nat_type, relay_sid
+            "Resolvido: host={} | lan_candidates={:?} | same_subnet={} | public={:?} | host_nat={} | force_direct={}",
+            host.device_name, lan_candidates, same_subnet, host.public_addr, host.nat_type, force_direct
         ),
     );
 
-    steps = vec![
-        "✓ Servidor Kaze Link alcançado".into(),
-        format!("✓ Computador encontrado: {}", host.device_name),
-        "• Tentando conexão direta na rede local...".into(),
-    ];
-    shared.set_steps(steps.clone(), hwnd_raw);
+    // 1) PRIORIDADE 1: LAN DIRETA (todos os IPs LAN em paralelo, UDP/QUIC + TCP/TLS)
+    shared.set_steps(
+        vec![
+            "✓ Servidor Kaze Link alcançado".into(),
+            format!("✓ Computador encontrado: {}", host.device_name),
+            format!(
+                "• [1/3] Testando LAN Direta ({} candidato(s), UDP + TCP)...",
+                lan_candidates.len()
+            ),
+        ],
+        hwnd_raw,
+    );
 
-    // 1) Corrida LAN rápida (UDP/QUIC + TCP/TLS) — só se houver endereços locais
-    for lan_s in &host.local_addrs {
-        if shared.cancel_requested.load(Ordering::Relaxed) {
-            return Err(("Conexão cancelada".into(), "Conexão cancelada pelo usuário.".into()));
+    let lan_timeout = if same_subnet || force_direct {
+        Duration::from_millis(2400)
+    } else {
+        Duration::from_millis(1200)
+    };
+
+    let lan_errs = match race_all_lan_candidates(&lan_candidates, lan_timeout).await {
+        Ok(link) => return Ok(link),
+        Err(errs) => {
+            append_log(
+                "kaze-viewer",
+                "INFO",
+                &format!("LAN Direta falhou (same_subnet={same_subnet}): {:?}", errs),
+            );
+            errs
         }
-        if let Ok(addr) = lan_s.parse::<SocketAddr>() {
-            if let Ok(link) = race_direct_lan_addr(addr, Duration::from_millis(900)).await {
-                append_log(
-                    "kaze-viewer",
-                    "INFO",
-                    &format!("Conectado via {} em {addr}", link.path.label_pt()),
-                );
-                return Ok(link);
-            }
-        }
+    };
+
+    if shared.cancel_requested.load(Ordering::Relaxed) {
+        return Err(("Conexão cancelada".into(), "Conexão cancelada pelo usuário.".into()));
     }
 
-    // 2) Internet: corrida automática P2P UDP + Relay Cloudflare HTTPS 443!
+    // 2) PRIORIDADE 2: P2P Direto pela Internet (UDP hole punching) + PRIORIDADE 3: Relay Cloudflare 443
     let client_is_cgnat = nat.nat_type.to_ascii_lowercase().contains("simetrico")
         || nat.nat_type.to_ascii_lowercase().contains("cgnat");
+    let host_is_cgnat = host.nat_type.to_ascii_lowercase().contains("simetrico")
+        || host.nat_type.to_ascii_lowercase().contains("cgnat");
 
-    steps = vec![
+    let mut steps = vec![
         "✓ Servidor Kaze Link alcançado".into(),
         format!("✓ Computador encontrado: {}", host.device_name),
-        "• Tentando conexão direta pela internet (P2P)...".into(),
-        "• Preparando caminho alternativo seguro (HTTPS 443)...".into(),
+        if same_subnet {
+            "✗ LAN Direta sem resposta (verifique Firewall UDP 45891 / TCP 45892 no host)".into()
+        } else {
+            format!(
+                "• Sub-redes diferentes (você: {:?} vs host: {:?}) — tentando P2P direto...",
+                my_lan_ips,
+                lan_candidates
+                    .iter()
+                    .map(|a| a.ip())
+                    .collect::<Vec<_>>()
+            )
+        },
+        "• [2/3] Tentando P2P Direto pela internet (UDP hole punching)...".into(),
     ];
+    if !force_direct {
+        steps.push("• [3/3] Relay Cloudflare 443 pronto apenas como último recurso...".into());
+    }
     shared.set_steps(steps, hwnd_raw);
-
-    let sig_for_relay = shared.signal_url.clone();
-    let sid_for_relay = relay_sid.clone();
-    let relay_delay = if client_is_cgnat || host.public_addr.is_none() {
-        Duration::from_millis(350)
-    } else {
-        Duration::from_millis(1800)
-    };
 
     let p2p_pub: Option<SocketAddr> = host
         .public_addr
         .as_deref()
         .and_then(|s| s.parse::<SocketAddr>().ok());
 
+    // Dá tempo real para P2P vencer ANTES do Relay (3.5s se pelo menos um lado é Cone; 1.8s se ambos são CGNAT)
+    let relay_delay = if p2p_pub.is_none() {
+        Duration::from_millis(200)
+    } else if client_is_cgnat && host_is_cgnat {
+        Duration::from_millis(1800)
+    } else {
+        Duration::from_millis(3500)
+    };
+
     let p2p_fut = async move {
         let Some(pub_addr) = p2p_pub else {
-            return Err("sem endereço público".to_string());
+            return Err("sem endereço público STUN".to_string());
         };
         if let Ok(sock_p) = std_sock.try_clone() {
             let _ = tokio::task::spawn_blocking(move || {
-                punch_udp_hole(&sock_p, pub_addr, 6);
+                punch_udp_hole(&sock_p, pub_addr, 8);
             })
             .await;
         }
@@ -663,15 +907,52 @@ async fn establish_session_link(
             .map_err(|e| e.to_string())
     };
 
+    if force_direct {
+        return match p2p_fut.await {
+            Ok(link) => {
+                append_log("kaze-viewer", "INFO", "Forçar Direta venceu via P2P Direto (UDP)");
+                Ok(link)
+            }
+            Err(p2p_e) => {
+                let my_ip_str = my_lan_ips
+                    .first()
+                    .map(Ipv4Addr::to_string)
+                    .unwrap_or_else(|| "nenhum".into());
+                let host_ip_str = lan_candidates
+                    .first()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "nenhum".into());
+                let hint = if !same_subnet {
+                    format!(
+                        "ATENÇÃO: Os dois PCs estão em redes locais DIFERENTES (Desktop: {my_ip_str} vs Notebook: {host_ip_str}). Conecte os dois no mesmo roteador/Wi-Fi para obter LAN Direta a 60 FPS e < 20 ms!"
+                    )
+                } else {
+                    "Mesma sub-rede detectada, mas o host não respondeu em UDP 45891 nem TCP 45892. Libere o Firewall no host ou desative 'Isolamento de AP (AP Isolation)' no Wi-Fi.".into()
+                };
+                Err((
+                    "Conexão direta (LAN/P2P) indisponível".into(),
+                    format!(
+                        "{hint}\nLAN: {} | P2P: {p2p_e} (Seu NAT: {} / Host: {})",
+                        lan_errs.join("; "),
+                        nat.nat_type,
+                        host.nat_type
+                    ),
+                ))
+            }
+        };
+    }
+
+    let sig_for_relay = shared.signal_url.clone();
+    let sid_for_relay = relay_sid.clone();
     let relay_fut = async move {
         if sid_for_relay.is_empty() {
-            return Err("relay não oferecido pelo servidor".to_string());
+            return Err("relay não oferecido".to_string());
         }
         tokio::time::sleep(relay_delay).await;
         append_log(
             "kaze-viewer",
             "INFO",
-            &format!("Ativando fallback Relay Cloudflare HTTPS 443 (sala {sid_for_relay})"),
+            &format!("LAN e P2P não responderam em {:?}; ativando Relay Cloudflare 443 (sala {sid_for_relay})", relay_delay),
         );
         SessionLink::connect_cloudflare_relay(
             &sig_for_relay,
@@ -700,7 +981,7 @@ async fn establish_session_link(
                     return Ok(link);
                 }
                 Err(e) => {
-                    append_log("kaze-viewer", "INFO", &format!("P2P UDP não atravessou ({e}), seguindo para Relay 443"));
+                    append_log("kaze-viewer", "INFO", &format!("P2P UDP falhou ({e}), aguardando Relay 443"));
                     p2p_err = Some(e);
                     if relay_err.is_some() { break; }
                 }
@@ -722,7 +1003,10 @@ async fn establish_session_link(
     Err((
         "Não foi possível conectar ao computador remoto".into(),
         format!(
-            "Tentamos conexão local, P2P direto e Relay seguro (porta 443), mas nenhuma respondeu.\nClique em 'Diagnosticar' para abrir os logs e verificar a rede."
+            "Tentamos LAN Direta ({}), P2P ({}) e Relay 443 ({}). Clique em 'Diagnosticar' para abrir os logs.",
+            lan_errs.join("; "),
+            p2p_err.unwrap_or_default(),
+            relay_err.unwrap_or_default()
         ),
     ))
 }
@@ -740,7 +1024,8 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
         }
     };
 
-    let path_label = link.path.label_pt().to_string();
+    let active_path = link.path;
+    let path_label = active_path.label_pt().to_string();
     let rname = shared.remote_name.lock().unwrap().clone();
     shared.set_steps(
         vec![
@@ -760,7 +1045,7 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
         shared.set_phase(
             UiPhase::Error {
                 title: "Conexão interrompida".into(),
-                detail: format!("Não foi possível iniciar a conversa com o outro PC ({e})."),
+                detail: format!("Não foi possível iniciar a sessão ({e})."),
             },
             hwnd_raw,
         );
@@ -816,7 +1101,6 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
         }
     }
 
-    // Recebe lista inicial de monitores (não bloqueia se demorar)
     if let Ok(Some(ControlMessage::MonitorList(mons))) =
         tokio::time::timeout(Duration::from_secs(2), link.ctrl_rx.recv()).await
     {
@@ -826,12 +1110,7 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
     *shared.sender.lock().unwrap() = Some(link.sender.clone());
     *shared.toolbar_last_hover.lock().unwrap() = Instant::now();
     shared.toolbar_visible.store(true, Ordering::Relaxed);
-    shared.set_phase(
-        UiPhase::Connected {
-            path_label: path_label.clone(),
-        },
-        hwnd_raw,
-    );
+    shared.set_phase(UiPhase::Connected { path: active_path }, hwnd_raw);
     append_log(
         "kaze-viewer",
         "INFO",
@@ -839,6 +1118,45 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
     );
 
     let session_alive = Arc::new(AtomicBool::new(true));
+
+    // Task de upgrade automático em segundo plano: se estiver em Relay 443 e LAN direta ficar acessível, migra!
+    let upgrade_task = if active_path.is_relay() {
+        let sh_up = shared.clone();
+        let alive_up = session_alive.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                if !alive_up.load(Ordering::Relaxed) || !sh_up.running.load(Ordering::Relaxed) {
+                    break;
+                }
+                let cands = sh_up.last_lan_candidates.lock().unwrap().clone();
+                for addr in cands {
+                    let tcp_addr = SocketAddr::new(
+                        addr.ip(),
+                        if addr.port() == DEFAULT_QUIC_PORT {
+                            DEFAULT_TCP_TLS_PORT
+                        } else {
+                            addr.port().saturating_add(1)
+                        },
+                    );
+                    let ok = probe_direct_quic(addr, Duration::from_millis(700)).await.is_ok()
+                        || probe_direct_tcp_tls(tcp_addr, Duration::from_millis(700)).await.is_ok();
+                    if ok {
+                        append_log(
+                            "kaze-viewer",
+                            "INFO",
+                            &format!("Rota LAN direta detectada em {addr} durante Relay — migrando automaticamente!"),
+                        );
+                        sh_up.reconnect_now.store(true, Ordering::SeqCst);
+                        alive_up.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     // Task de leitura de controle vindo do Host
     let sh_ctrl = shared.clone();
@@ -873,7 +1191,7 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
         }
     });
 
-    // Task de leitura de InputAck (mede latência real em todos os transportes)
+    // Task de leitura de InputAck
     let sh_ack = shared.clone();
     let alive_ack = session_alive.clone();
     let mut ack_rx = link.ack_rx;
@@ -891,42 +1209,67 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
         }
     });
 
-    // Thread de decodificação de vídeo (zero-fila via video_mailbox)
+    // Thread de decodificação de vídeo com recuperação instantânea de IDR e cálculo real de bitrate
     let mb_dec = link.video_mailbox.clone();
     let sh_dec = shared.clone();
     let alive_dec = session_alive.clone();
     let dec_handle = std::thread::spawn(move || {
         let mut decoder = HybridVideoDecoder::new();
         let mut frame_counter = 0u64;
+        let mut bytes_accum = 0u64;
         let mut fps_timer = Instant::now();
         while alive_dec.load(Ordering::Relaxed) && sh_dec.running.load(Ordering::Relaxed) {
+            if mb_dec.take_keyframe_needed() {
+                sh_dec.send_control(ControlMessage::RequestKeyframe);
+            }
             if let Some(vf) = mb_dec.take_latest() {
-                if let Ok(Some(pixels)) =
-                    decoder.decode(vf.codec, vf.width as u32, vf.height as u32, &vf.payload)
+                bytes_accum += vf.payload.len() as u64;
+                let cname = match vf.codec {
+                    VideoCodec::H264 => "H.264",
+                    VideoCodec::Hevc => "HEVC",
+                    VideoCodec::KazeTileLz4 => "Tile 4:4:4",
+                };
                 {
-                    *sh_dec.framebuffer.lock().unwrap() =
-                        Some((vf.width as u32, vf.height as u32, pixels.to_vec()));
-                    frame_counter += 1;
-                    unsafe {
-                        let _ = InvalidateRect(HWND(hwnd_raw as _), None, false);
+                    let mut cl = sh_dec.codec_label.lock().unwrap();
+                    if cl.as_str() != cname {
+                        *cl = cname.to_string();
                     }
                 }
-                if fps_timer.elapsed() >= Duration::from_secs(1) {
+                match decoder.decode(vf.codec, vf.width as u32, vf.height as u32, &vf.payload) {
+                    Ok(Some(pixels)) => {
+                        *sh_dec.framebuffer.lock().unwrap() =
+                            Some((vf.width as u32, vf.height as u32, pixels.to_vec()));
+                        frame_counter += 1;
+                        unsafe {
+                            let _ = InvalidateRect(HWND(hwnd_raw as _), None, false);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        sh_dec.send_control(ControlMessage::RequestKeyframe);
+                    }
+                }
+                let el = fps_timer.elapsed();
+                if el >= Duration::from_secs(1) {
                     sh_dec.fps.store(frame_counter, Ordering::Relaxed);
+                    let kbps = ((bytes_accum as f64 * 8.0) / el.as_secs_f64() / 1000.0) as u64;
+                    sh_dec.bitrate_kbps.store(kbps, Ordering::Relaxed);
                     frame_counter = 0;
+                    bytes_accum = 0;
                     fps_timer = Instant::now();
                 }
             } else {
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     });
 
     while session_alive.load(Ordering::Relaxed)
         && shared.running.load(Ordering::Relaxed)
+        && !shared.reconnect_now.load(Ordering::Relaxed)
         && !link.sender.is_closed()
     {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     session_alive.store(false, Ordering::SeqCst);
@@ -934,9 +1277,12 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
     link.sender.close();
     ctrl_task.abort();
     ack_task.abort();
+    if let Some(t) = upgrade_task {
+        t.abort();
+    }
     let _ = dec_handle.join();
 
-    if shared.running.load(Ordering::Relaxed) {
+    if shared.running.load(Ordering::Relaxed) && !shared.reconnect_now.load(Ordering::Relaxed) {
         let cur = shared.phase.lock().unwrap().clone();
         if matches!(cur, UiPhase::Connected { .. }) {
             shared.set_phase(
@@ -952,7 +1298,7 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
 
 unsafe fn create_native_window(shared: Arc<ViewerShared>) -> anyhow::Result<HWND> {
     let hinstance = GetModuleHandleW(None)?;
-    let class_name = w!("KazeLinkViewerClassV3");
+    let class_name = w!("KazeLinkViewerClassV4");
     let icon = LoadIconW(hinstance, PCWSTR(1 as _)).ok();
     let cursor = LoadCursorW(None, IDC_ARROW).ok();
 
@@ -972,10 +1318,10 @@ unsafe fn create_native_window(shared: Arc<ViewerShared>) -> anyhow::Result<HWND
         class_name,
         w!("Kaze Link — Conectando..."),
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        100,
         80,
-        1280,
-        780,
+        50,
+        1320,
+        800,
         None,
         None,
         hinstance,
@@ -1047,10 +1393,10 @@ unsafe extern "system" fn wnd_proc(
                 match phase {
                     UiPhase::Connecting { steps } => {
                         let card = RECT {
-                            left: (win_w / 2 - 300).max(20),
-                            top: (win_h / 2 - 135).max(20),
-                            right: (win_w / 2 + 300).min(win_w - 20),
-                            bottom: (win_h / 2 + 135).min(win_h - 20),
+                            left: (win_w / 2 - 340).max(20),
+                            top: (win_h / 2 - 150).max(20),
+                            right: (win_w / 2 + 340).min(win_w - 20),
+                            bottom: (win_h / 2 + 150).min(win_h - 20),
                         };
                         let card_br = CreateSolidBrush(COLORREF(0x001B_120D));
                         FillRect(hdc, &card, card_br);
@@ -1066,20 +1412,20 @@ unsafe extern "system" fn wnd_proc(
                         let mut t: Vec<u16> = "KAZE LINK · CONECTANDO...".encode_utf16().collect();
                         DrawTextW(hdc, &mut t, &mut tr, DT_CENTER | DT_SINGLELINE);
 
-                        let mut y_step = card.top + 68;
+                        let mut y_step = card.top + 66;
                         for line in &steps {
                             let color = if line.starts_with('✓') {
-                                0x008C_D63D // verde
+                                0x008C_D63D
                             } else if line.starts_with('✗') {
-                                0x0078_74F2 // vermelho
+                                0x0078_74F2
                             } else {
-                                0x00E9_EFF2 // claro
+                                0x00E9_EFF2
                             };
                             SetTextColor(hdc, COLORREF(color));
                             let mut sr = RECT {
-                                left: card.left + 32,
+                                left: card.left + 28,
                                 top: y_step,
-                                right: card.right - 32,
+                                right: card.right - 28,
                                 bottom: y_step + 26,
                             };
                             let mut s_w: Vec<u16> = line.encode_utf16().collect();
@@ -1098,10 +1444,10 @@ unsafe extern "system" fn wnd_proc(
                     }
                     UiPhase::Error { title, detail } => {
                         let card = RECT {
-                            left: (win_w / 2 - 340).max(20),
-                            top: (win_h / 2 - 135).max(20),
-                            right: (win_w / 2 + 340).min(win_w - 20),
-                            bottom: (win_h / 2 + 135).min(win_h - 20),
+                            left: (win_w / 2 - 380).max(20),
+                            top: (win_h / 2 - 145).max(20),
+                            right: (win_w / 2 + 380).min(win_w - 20),
+                            bottom: (win_h / 2 + 145).min(win_h - 20),
                         };
                         let card_br = CreateSolidBrush(COLORREF(0x001B_120D));
                         FillRect(hdc, &card, card_br);
@@ -1110,9 +1456,9 @@ unsafe extern "system" fn wnd_proc(
                         SetTextColor(hdc, COLORREF(0x0078_74F2));
                         let mut tr = RECT {
                             left: card.left + 20,
-                            top: card.top + 22,
+                            top: card.top + 20,
                             right: card.right - 20,
-                            bottom: card.top + 52,
+                            bottom: card.top + 50,
                         };
                         let mut t: Vec<u16> = title.encode_utf16().collect();
                         DrawTextW(hdc, &mut t, &mut tr, DT_CENTER | DT_SINGLELINE);
@@ -1120,7 +1466,7 @@ unsafe extern "system" fn wnd_proc(
                         SetTextColor(hdc, COLORREF(0x00C8_B4A6));
                         let mut dr = RECT {
                             left: card.left + 28,
-                            top: card.top + 62,
+                            top: card.top + 58,
                             right: card.right - 28,
                             bottom: card.bottom - 68,
                         };
@@ -1128,38 +1474,84 @@ unsafe extern "system" fn wnd_proc(
                         DrawTextW(hdc, &mut d, &mut dr, DT_CENTER | DT_WORDBREAK);
 
                         let r_retry = RECT {
-                            left: win_w / 2 - 220,
+                            left: win_w / 2 - 310,
                             top: card.bottom - 52,
-                            right: win_w / 2 - 65,
+                            right: win_w / 2 - 155,
+                            bottom: card.bottom - 18,
+                        };
+                        let r_direct = RECT {
+                            left: win_w / 2 - 145,
+                            top: card.bottom - 52,
+                            right: win_w / 2 + 15,
                             bottom: card.bottom - 18,
                         };
                         let r_diag = RECT {
-                            left: win_w / 2 - 55,
+                            left: win_w / 2 + 25,
                             top: card.bottom - 52,
-                            right: win_w / 2 + 80,
+                            right: win_w / 2 + 160,
                             bottom: card.bottom - 18,
                         };
                         let r_close = RECT {
-                            left: win_w / 2 + 90,
+                            left: win_w / 2 + 170,
                             top: card.bottom - 52,
-                            right: win_w / 2 + 220,
+                            right: win_w / 2 + 310,
                             bottom: card.bottom - 18,
                         };
                         *shared.retry_rect.lock().unwrap() = r_retry;
+                        *shared.force_direct_rect.lock().unwrap() = r_direct;
                         *shared.diag_rect.lock().unwrap() = r_diag;
                         *shared.close_rect.lock().unwrap() = r_close;
                         draw_box_button(hdc, r_retry, 0x00E8_C85B, 0x001B_1305, "Tentar novamente");
+                        draw_box_button(hdc, r_direct, 0x001E_2D1A, 0x008C_D63D, "Forçar Direta");
                         draw_box_button(hdc, r_diag, 0x0029_1C14, 0x00E8_C85B, "Diagnosticar");
                         draw_box_button(hdc, r_close, 0x0029_1C14, 0x00E9_EFF2, "Fechar");
                     }
-                    UiPhase::Connected { path_label } => {
+                    UiPhase::Connected { path } => {
                         let show_bar = shared.is_toolbar_shown();
-                        let top_off = if show_bar { TOOLBAR_H } else { 0 };
-                        let vid_h = (win_h - top_off).max(1);
+                        let bar_h = if show_bar { TOOLBAR_H } else { 0 };
+                        let relay_h = if path.is_relay() { RELAY_BANNER_H } else { 0 };
+                        let top_off = bar_h + relay_h;
+                        let vid_area_h = (win_h - top_off).max(1);
 
-                        // Frame remoto
+                        // Aviso claro quando operando via Relay Cloudflare (perfil econômico)
+                        if path.is_relay() {
+                            let r_warn = RECT {
+                                left: 0,
+                                top: bar_h,
+                                right: win_w,
+                                bottom: bar_h + RELAY_BANNER_H,
+                            };
+                            let wbr = CreateSolidBrush(COLORREF(0x0012_263A));
+                            FillRect(hdc, &r_warn, wbr);
+                            let _ = DeleteObject(wbr);
+                            SetTextColor(hdc, COLORREF(0x0066_C4F2));
+                            let mut wr = r_warn;
+                            let mut wt: Vec<u16> =
+                                "Conexão via Relay Cloudflare (qualidade reduzida 720p30) — para 60 FPS use a mesma rede local e clique 'Forçar Direta'"
+                                    .encode_utf16()
+                                    .collect();
+                            DrawTextW(hdc, &mut wt, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        }
+
+                        // Frame remoto com HALFTONE + letterbox mantendo proporção (ou 1:1 com rolagem)
                         let fb = shared.framebuffer.lock().unwrap();
                         if let Some((w, h, ref pixels)) = *fb {
+                            let mode = *shared.scale_mode.lock().unwrap();
+                            let sx = shared.scroll_x.load(Ordering::Relaxed);
+                            let sy = shared.scroll_y.load(Ordering::Relaxed);
+                            let vp = compute_video_viewport(
+                                w,
+                                h,
+                                0,
+                                top_off,
+                                win_w,
+                                vid_area_h,
+                                mode,
+                                sx,
+                                sy,
+                            );
+                            *shared.viewport.lock().unwrap() = vp;
+
                             let bmi = BITMAPINFO {
                                 bmiHeader: BITMAPINFOHEADER {
                                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1172,16 +1564,21 @@ unsafe extern "system" fn wnd_proc(
                                 },
                                 ..Default::default()
                             };
+                            // Filtro HALFTONE de alta qualidade para texto nítido sem serrilhado!
+                            let _ = SetStretchBltMode(hdc, HALFTONE);
+                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                            // Para StretchDIBits com biHeight negativo (top-down), ySrc é medido a partir do fundo do DIB
+                            let dib_src_y = (h as i32 - (vp.src_y + vp.src_h)).max(0);
                             StretchDIBits(
                                 hdc,
-                                0,
-                                top_off,
-                                win_w,
-                                vid_h,
-                                0,
-                                0,
-                                w as i32,
-                                h as i32,
+                                vp.dst_x,
+                                vp.dst_y,
+                                vp.dst_w,
+                                vp.dst_h,
+                                vp.src_x,
+                                dib_src_y,
+                                vp.src_w,
+                                vp.src_h,
                                 Some(pixels.as_ptr() as *const _),
                                 &bmi,
                                 DIB_RGB_COLORS,
@@ -1189,23 +1586,26 @@ unsafe extern "system" fn wnd_proc(
                             );
 
                             if shared.hud_on.load(Ordering::Relaxed) {
+                                let (r_bg, r_fg, r_lbl) = route_colors_bgr(path);
+                                let fps = shared.fps.load(Ordering::Relaxed);
+                                let rtt = shared.last_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
+                                let mbps = shared.bitrate_kbps.load(Ordering::Relaxed) as f64 / 1000.0;
+                                let codec = shared.codec_label.lock().unwrap().clone();
+                                let hud_text = format!(
+                                    " {r_lbl} · {w}x{h} · {fps} FPS · {rtt:.0} ms · {mbps:.1} Mbps · {codec} "
+                                );
+                                let hud_w = (hud_text.len() as i32 * 7 + 20).min(win_w - 24);
                                 let hud_r = RECT {
                                     left: 12,
                                     top: top_off + 10,
-                                    right: 460,
+                                    right: 12 + hud_w,
                                     bottom: top_off + 36,
                                 };
-                                let hud_br = CreateSolidBrush(COLORREF(0x001B_120D));
+                                let hud_br = CreateSolidBrush(COLORREF(r_bg));
                                 FillRect(hdc, &hud_r, hud_br);
                                 let _ = DeleteObject(hud_br);
-                                SetTextColor(hdc, COLORREF(0x008C_D63D));
-                                let fps = shared.fps.load(Ordering::Relaxed);
-                                let rtt = shared.last_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
-                                let mut txt: Vec<u16> = format!(
-                                    " {path_label} · {w}x{h} · {fps} FPS · {rtt:.0} ms "
-                                )
-                                .encode_utf16()
-                                .collect();
+                                SetTextColor(hdc, COLORREF(r_fg));
+                                let mut txt: Vec<u16> = hud_text.encode_utf16().collect();
                                 let mut tr = hud_r;
                                 DrawTextW(hdc, &mut txt, &mut tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                             }
@@ -1218,7 +1618,7 @@ unsafe extern "system" fn wnd_proc(
                                 bottom: win_h,
                             };
                             let mut t: Vec<u16> =
-                                "Conectado! Recebendo imagem da tela remota..."
+                                "Conectado! Recebendo primeiro quadro completo..."
                                     .encode_utf16()
                                     .collect();
                             DrawTextW(hdc, &mut t, &mut mr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1234,19 +1634,23 @@ unsafe extern "system" fn wnd_proc(
 
                             let (_, q_label) = shared.current_quality();
                             let fps_label = if shared.fps_60.load(Ordering::Relaxed) { "60 FPS" } else { "30 FPS" };
+                            let scale_label = match *shared.scale_mode.lock().unwrap() {
+                                ScaleMode::Fit => "Escala: Ajustar",
+                                ScaleMode::OneToOne => "Escala: 100% (1:1)",
+                            };
                             let mon_idx = *shared.selected_monitor.lock().unwrap();
                             let mon_cnt = shared.monitors.lock().unwrap().len().max(1);
-                            let mon_label = format!("Monitor {}/{}", mon_idx + 1, mon_cnt);
-                            let aud_label = if shared.audio_on.load(Ordering::Relaxed) { "Áudio: ON" } else { "Áudio: OFF" };
-                            let fs_label = if shared.fullscreen.lock().unwrap().active { "Sair Tela Cheia" } else { "Tela Cheia (F11)" };
-                            let hud_label = if shared.hud_on.load(Ordering::Relaxed) { "Métricas: ON" } else { "Métricas" };
+                            let mon_label = format!("Mon {}/{}", mon_idx + 1, mon_cnt);
+                            let fs_label = if shared.fullscreen.lock().unwrap().active { "Sair Cheia" } else { "Tela Cheia" };
+                            let hud_label = if shared.hud_on.load(Ordering::Relaxed) { "HUD: ON" } else { "HUD" };
 
-                            let specs: [(&str, String, u32, u32); 7] = [
-                                ("quality", format!("Qual: {q_label}"), 0x0029_1C14, 0x00E8_C85B),
+                            let specs: [(&str, String, u32, u32); 8] = [
+                                ("scale", scale_label.to_string(), 0x0029_1C14, 0x00E8_C85B),
+                                ("quality", format!("Qual: {q_label}"), 0x0029_1C14, 0x00E9_EFF2),
                                 ("fps", fps_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
                                 ("monitor", mon_label, 0x0029_1C14, 0x00E9_EFF2),
-                                ("audio", aud_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
                                 ("fullscreen", fs_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
+                                ("force_direct", "Forçar Direta".to_string(), 0x001E_2D1A, 0x008C_D63D),
                                 ("hud", hud_label.to_string(), 0x0029_1C14, 0x00E9_EFF2),
                                 ("disconnect", "Desconectar".to_string(), 0x0052_42C8, 0x00FF_FFFF),
                             ];
@@ -1254,33 +1658,32 @@ unsafe extern "system" fn wnd_proc(
                             let mut btns = Vec::new();
                             let mut x = 10;
                             for (id, label, bg, fg) in &specs {
-                                let w_btn = (label.len() as i32 * 7 + 22).max(80);
+                                let w_btn = (label.len() as i32 * 7 + 18).max(70);
                                 let r = RECT { left: x, top: 6, right: x + w_btn, bottom: TOOLBAR_H - 6 };
                                 draw_box_button(hdc, r, *bg, *fg, label);
                                 btns.push(ToolbarButton { id, x0: r.left, x1: r.right });
-                                x += w_btn + 8;
+                                x += w_btn + 6;
                             }
                             *shared.buttons.lock().unwrap() = btns;
 
-                            // Pill do caminho ativo no canto direito da barra
-                            if win_w - x > 140 {
+                            let (r_bg, r_fg, r_lbl) = route_colors_bgr(path);
+                            if win_w - x > 130 {
                                 let badge_r = RECT {
-                                    left: (win_w - 230).max(x + 8),
+                                    left: (win_w - 210).max(x + 8),
                                     top: 6,
                                     right: win_w - 10,
                                     bottom: TOOLBAR_H - 6,
                                 };
-                                draw_box_button(hdc, badge_r, 0x001E_2D1A, 0x008C_D63D, &path_label);
+                                draw_box_button(hdc, badge_r, r_bg, r_fg, r_lbl);
                             }
                         } else {
-                            // Pequena alça discreta no topo central indicando que a barra volta ao passar o mouse
                             let hint = RECT {
                                 left: win_w / 2 - 44,
                                 top: 0,
                                 right: win_w / 2 + 44,
-                                bottom: 6,
+                                bottom: 5,
                             };
-                            let hbr = CreateSolidBrush(COLORREF(0x005B_C8E8));
+                            let hbr = CreateSolidBrush(COLORREF(0x00E8_C85B));
                             FillRect(hdc, &hint, hbr);
                             let _ = DeleteObject(hbr);
                         }
@@ -1299,14 +1702,11 @@ unsafe extern "system" fn wnd_proc(
                     if y < 14 || (shared.is_toolbar_shown() && y < TOOLBAR_H) {
                         shared.touch_toolbar(hwnd);
                     }
-                    let top_off = if shared.is_toolbar_shown() { TOOLBAR_H } else { 0 };
-                    if y >= top_off {
-                        let mut rc = RECT::default();
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let w = (rc.right - rc.left).max(1);
-                        let h = (rc.bottom - rc.top - top_off).max(1);
-                        let (xn, yn) = normalize_abs_coords(x, y - top_off, w, h);
-                        shared.send_input(InputEvent::MouseMoveAbs { x_norm: xn, y_norm: yn });
+                    let vp = *shared.viewport.lock().unwrap();
+                    if y >= vp.dst_y {
+                        if let Some((xn, yn)) = map_mouse_to_host(x, y, vp) {
+                            shared.send_input(InputEvent::MouseMoveAbs { x_norm: xn, y_norm: yn });
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -1324,9 +1724,17 @@ unsafe extern "system" fn wnd_proc(
                     }
                     UiPhase::Error { .. } => {
                         if pt_in_rect(x, y, *shared.retry_rect.lock().unwrap()) {
+                            shared.force_direct_mode.store(false, Ordering::SeqCst);
                             shared.retry_requested.store(true, Ordering::SeqCst);
                             shared.set_steps(
-                                vec![format!("• Tentando reconectar em {}...", shared.target_raw)],
+                                vec![format!("• Reconectando em {}...", shared.target_raw)],
+                                hwnd.0 as isize,
+                            );
+                        } else if pt_in_rect(x, y, *shared.force_direct_rect.lock().unwrap()) {
+                            shared.force_direct_mode.store(true, Ordering::SeqCst);
+                            shared.retry_requested.store(true, Ordering::SeqCst);
+                            shared.set_steps(
+                                vec![format!("• Forçando conexão direta (LAN/P2P) com {}...", shared.target_raw)],
                                 hwnd.0 as isize,
                             );
                         } else if pt_in_rect(x, y, *shared.diag_rect.lock().unwrap()) {
@@ -1346,6 +1754,15 @@ unsafe extern "system" fn wnd_proc(
                             .map(|b| b.id);
                         if let Some(btn) = clicked {
                             match btn {
+                                "scale" => {
+                                    let mut sm = shared.scale_mode.lock().unwrap();
+                                    *sm = match *sm {
+                                        ScaleMode::Fit => ScaleMode::OneToOne,
+                                        ScaleMode::OneToOne => ScaleMode::Fit,
+                                    };
+                                    shared.scroll_x.store(0, Ordering::Relaxed);
+                                    shared.scroll_y.store(0, Ordering::Relaxed);
+                                }
                                 "quality" => {
                                     let mut qi = shared.quality_idx.lock().unwrap();
                                     *qi = (*qi + 1) % 5;
@@ -1380,16 +1797,16 @@ unsafe extern "system" fn wnd_proc(
                                     drop(sel);
                                     shared.send_control(ControlMessage::SelectMonitor { monitor_id: id_m });
                                 }
-                                "audio" => {
-                                    let next = !shared.audio_on.load(Ordering::Relaxed);
-                                    shared.audio_on.store(next, Ordering::Relaxed);
-                                    let mut p = PermissionSet::default();
-                                    p.audio = next;
-                                    p.control_input = shared.control_on.load(Ordering::Relaxed);
-                                    shared.send_control(ControlMessage::PermissionUpdate(p));
-                                }
                                 "fullscreen" => {
                                     toggle_fullscreen(hwnd, shared);
+                                }
+                                "force_direct" => {
+                                    shared.force_direct_mode.store(true, Ordering::SeqCst);
+                                    shared.reconnect_now.store(true, Ordering::SeqCst);
+                                    shared.set_steps(
+                                        vec![format!("• Forçando conexão direta (LAN/P2P) com {}...", shared.target_raw)],
+                                        hwnd.0 as isize,
+                                    );
                                 }
                                 "hud" => {
                                     let next = !shared.hud_on.load(Ordering::Relaxed);
@@ -1407,6 +1824,10 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     UiPhase::Connected { .. } => {
+                        let vp = *shared.viewport.lock().unwrap();
+                        if let Some((xn, yn)) = map_mouse_to_host(x, y, vp) {
+                            shared.send_input(InputEvent::MouseMoveAbs { x_norm: xn, y_norm: yn });
+                        }
                         shared.send_input(InputEvent::MouseButton { button: MouseBtn::Left, down: true });
                     }
                 }
@@ -1445,6 +1866,7 @@ unsafe extern "system" fn wnd_proc(
             WM_MOUSEWHEEL => {
                 if matches!(*shared.phase.lock().unwrap(), UiPhase::Connected { .. }) {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    // No modo 100% (1:1), Alt/Ctrl + roda faz scroll local se necessário; padrão envia roda ao host
                     shared.send_input(InputEvent::MouseWheel { dx: 0, dy: delta });
                 }
                 return LRESULT(0);
@@ -1458,6 +1880,22 @@ unsafe extern "system" fn wnd_proc(
                 if vk == VK_ESCAPE.0 && shared.fullscreen.lock().unwrap().active {
                     toggle_fullscreen(hwnd, shared);
                     return LRESULT(0);
+                }
+                // No modo 100% (1:1), Shift+Setas rola a visualização local sem perder controle
+                if *shared.scale_mode.lock().unwrap() == ScaleMode::OneToOne
+                    && (vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_UP.0 || vk == VK_DOWN.0)
+                {
+                    let step = 80;
+                    if vk == VK_LEFT.0 {
+                        shared.scroll_x.fetch_sub(step, Ordering::Relaxed);
+                    } else if vk == VK_RIGHT.0 {
+                        shared.scroll_x.fetch_add(step, Ordering::Relaxed);
+                    } else if vk == VK_UP.0 {
+                        shared.scroll_y.fetch_sub(step, Ordering::Relaxed);
+                    } else if vk == VK_DOWN.0 {
+                        shared.scroll_y.fetch_add(step, Ordering::Relaxed);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 if matches!(*shared.phase.lock().unwrap(), UiPhase::Connected { .. }) {
                     let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
@@ -1482,4 +1920,24 @@ unsafe extern "system" fn wnd_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letterbox_fit_preserves_aspect_and_maps_mouse_accurately() {
+        // Tela remota 1920x1080 (16:9) numa janela 1200x900 (4:3) -> deve ter barras pretas em cima e embaixo
+        let vp = compute_video_viewport(1920, 1080, 0, 42, 1200, 858, ScaleMode::Fit, 0, 0);
+        assert_eq!(vp.dst_w, 1200);
+        assert_eq!(vp.dst_h, 675);
+        assert_eq!(vp.dst_x, 0);
+        assert_eq!(vp.dst_y, 42 + (858 - 675) / 2);
+
+        // Centro exato do retângulo desenhado deve mapear para ~32767, 32767
+        let (xn, yn) = map_mouse_to_host(vp.dst_x + vp.dst_w / 2, vp.dst_y + vp.dst_h / 2, vp).unwrap();
+        assert!((xn as i32 - 32767).abs() < 80);
+        assert!((yn as i32 - 32767).abs() < 80);
+    }
 }

@@ -6,12 +6,18 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
+use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
 use crate::stun_discover_public_addr;
 
@@ -31,22 +37,158 @@ pub struct NatDiscoveryResult {
     pub rtt_ms: Option<f64>,
 }
 
-/// Descobre o IP IPv4 real da interface LAN ativa (sem retornar 127.0.0.1).
+/// Retorna `true` se o nome/descrição da interface pertence a adaptador virtual/VPN/WSL/Hyper-V.
+pub fn is_virtual_or_vpn_adapter(friendly_name: &str, description: &str, if_type: u32) -> bool {
+    // 24 = loopback, 131 = tunnel (TAP/VPN/Teredo/IP-HTTPS)
+    if if_type == 24 || if_type == 131 {
+        return true;
+    }
+    let combined = format!("{} {}", friendly_name, description).to_ascii_lowercase();
+    const BLOCKLIST: &[&str] = &[
+        "virtualbox",
+        "vbox",
+        "vmware",
+        "vmnet",
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "docker",
+        "tailscale",
+        "wireguard",
+        "zerotier",
+        "openvpn",
+        "tap-windows",
+        "wintun",
+        "hamachi",
+        "radmin",
+        "nordlynx",
+        "protonvpn",
+        "cloudflare warp",
+        "loopback",
+        "teredo",
+        "isatap",
+        "bluetooth",
+        "npcap",
+    ];
+    BLOCKLIST.iter().any(|kw| combined.contains(kw))
+}
+
+unsafe fn pwstr_to_string(p: PWSTR) -> String {
+    if p.0.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *p.0.add(len) != 0 && len < 256 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
+}
+
+/// Descobre TODOS os IPs IPv4 físicos/reais (Ethernet e Wi-Fi) ignorando VirtualBox, Hyper-V, WSL, VPN e APIPA.
+/// Ordena primeiro adaptadores com gateway ativo (LAN principal) e depois demais placas físicas.
 pub fn discover_lan_ipv4s() -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
-    for probe in ["1.1.1.1:80", "8.8.8.8:80"] {
-        if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
-            if sock.connect(probe).is_ok() {
-                if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
-                    let ip = *v4.ip();
-                    if !ip.is_loopback() && !ip.is_unspecified() && !out.contains(&ip) {
-                        out.push(ip);
+    let mut primary_with_gw: Vec<Ipv4Addr> = Vec::new();
+    let mut secondary_phys: Vec<Ipv4Addr> = Vec::new();
+
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST
+            | GAA_FLAG_SKIP_DNS_SERVER
+            | GAA_FLAG_INCLUDE_GATEWAYS;
+        let mut buf_len: u32 = 16 * 1024;
+        let mut buf = vec![0u8; buf_len as usize];
+
+        let mut ret = GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut buf_len,
+        );
+        if ret == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(buf_len as usize, 0);
+            ret = GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            );
+        }
+
+        if ret == NO_ERROR.0 {
+            let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            while !cur.is_null() {
+                let adapter = &*cur;
+                // IfOperStatusUp == 1
+                if adapter.OperStatus.0 == 1 {
+                    let fname = pwstr_to_string(adapter.FriendlyName);
+                    let desc = pwstr_to_string(adapter.Description);
+                    if !is_virtual_or_vpn_adapter(&fname, &desc, adapter.IfType) {
+                        let has_gw = !adapter.FirstGatewayAddress.is_null();
+                        let mut ua = adapter.FirstUnicastAddress;
+                        while !ua.is_null() {
+                            let sa = (*ua).Address.lpSockaddr;
+                            if !sa.is_null() && (*sa).sa_family == AF_INET {
+                                let sin = &*(sa as *const SOCKADDR_IN);
+                                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                                if !ip.is_loopback()
+                                    && !ip.is_unspecified()
+                                    && !ip.is_link_local()
+                                    && (ip.is_private() || !ip.is_multicast())
+                                {
+                                    if has_gw {
+                                        if !primary_with_gw.contains(&ip) {
+                                            primary_with_gw.push(ip);
+                                        }
+                                    } else if !secondary_phys.contains(&ip) {
+                                        secondary_phys.push(ip);
+                                    }
+                                }
+                            }
+                            ua = (*ua).Next;
+                        }
+                    }
+                }
+                cur = adapter.Next;
+            }
+        }
+    }
+
+    let mut out = primary_with_gw;
+    for ip in secondary_phys {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+
+    // Fallback seguro caso GetAdaptersAddresses não retorne nada
+    if out.is_empty() {
+        for probe in ["1.1.1.1:80", "8.8.8.8:80"] {
+            if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
+                if sock.connect(probe).is_ok() {
+                    if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+                        let ip = *v4.ip();
+                        if !ip.is_loopback()
+                            && !ip.is_unspecified()
+                            && !ip.is_link_local()
+                            && !out.contains(&ip)
+                        {
+                            out.push(ip);
+                        }
                     }
                 }
             }
         }
     }
     out
+}
+
+/// Verifica se dois IPs IPv4 pertencem provavelmente à mesma sub-rede /24 (ex.: 192.168.0.x).
+pub fn same_ipv4_subnet24(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    let ao = a.octets();
+    let bo = b.octets();
+    ao[0] == bo[0] && ao[1] == bo[1] && ao[2] == bo[2]
 }
 
 /// Descobre o endereço IP:porta público usando o MESMO UdpSocket que será usado pelo QUIC
@@ -543,6 +685,19 @@ mod tests {
         for ip in ips {
             assert!(!ip.is_loopback());
             assert!(!ip.is_unspecified());
+            assert!(!ip.is_link_local());
         }
+    }
+
+    #[test]
+    fn virtual_adapters_are_filtered_out() {
+        assert!(is_virtual_or_vpn_adapter("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", 6));
+        assert!(is_virtual_or_vpn_adapter("VirtualBox Host-Only Network", "VirtualBox", 6));
+        assert!(is_virtual_or_vpn_adapter("Tailscale", "Tailscale Tunnel", 53));
+        assert!(is_virtual_or_vpn_adapter("Loopback", "Loopback", 24));
+        assert!(!is_virtual_or_vpn_adapter("Ethernet", "Realtek PCIe GbE Family Controller", 6));
+        assert!(!is_virtual_or_vpn_adapter("Wi-Fi", "Intel(R) Wi-Fi 6 AX201", 71));
+        assert!(same_ipv4_subnet24(Ipv4Addr::new(192, 168, 0, 10), Ipv4Addr::new(192, 168, 0, 95)));
+        assert!(!same_ipv4_subnet24(Ipv4Addr::new(192, 168, 1, 69), Ipv4Addr::new(192, 168, 0, 95)));
     }
 }

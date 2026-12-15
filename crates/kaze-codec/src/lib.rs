@@ -110,7 +110,8 @@ pub fn probe_hardware_encoders() -> HardwareEncoderCapabilities {
     }
 }
 
-/// Redimensiona imagem BGRA preservando proporção para altura alvo (se menor que a origem).
+/// Redimensiona imagem BGRA preservando proporção usando filtro bilinear 2x2 rápido
+/// (sem borrar ou serrilhar texto, garantindo dimensões pares exigidas pelo NV12/H.264).
 pub fn resize_bgra_if_needed(
     src: &[u8],
     src_w: u32,
@@ -123,19 +124,66 @@ pub fn resize_bgra_if_needed(
     if src_h <= target_h || src_w == 0 || src_h == 0 {
         return (src.to_vec(), src_w, src_h);
     }
-    let dst_h = target_h.max(2);
-    let dst_w = ((src_w as u64 * dst_h as u64) / src_h as u64).max(2) as u32;
+    let dst_h = (target_h & !1).max(2);
+    let dst_w = ((((src_w as u64 * dst_h as u64) / src_h as u64) as u32) & !1).max(2);
     let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
 
-    for dy in 0..dst_h {
-        let sy = ((dy as u64 * src_h as u64) / dst_h as u64) as u32;
-        let src_row = (sy * src_w * 4) as usize;
-        let dst_row = (dy * dst_w * 4) as usize;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64) as u32;
-            let si = src_row + (sx * 4) as usize;
-            let di = dst_row + (dx * 4) as usize;
-            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+    let max_sx = (src_w - 1) as usize;
+    let max_sy = (src_h - 1) as usize;
+    let src_stride = (src_w * 4) as usize;
+
+    // Coordenadas em ponto fixo 16.16 para interpolação bilinear rápida sem float no loop interno
+    let scale_x = (((src_w as u64) << 16) / dst_w as u64) as usize;
+    let scale_y = (((src_h as u64) << 16) / dst_h as u64) as usize;
+
+    for dy in 0..dst_h as usize {
+        let fy = dy * scale_y;
+        let sy0 = (fy >> 16).min(max_sy);
+        let sy1 = (sy0 + 1).min(max_sy);
+        let wy1 = (fy & 0xFFFF) >> 8; // 0..255
+        let wy0 = 256 - wy1;
+
+        let row0 = sy0 * src_stride;
+        let row1 = sy1 * src_stride;
+        let dst_row = dy * (dst_w as usize) * 4;
+
+        for dx in 0..dst_w as usize {
+            let fx = dx * scale_x;
+            let sx0 = (fx >> 16).min(max_sx);
+            let sx1 = (sx0 + 1).min(max_sx);
+            let wx1 = (fx & 0xFFFF) >> 8; // 0..255
+            let wx0 = 256 - wx1;
+
+            let w00 = wx0 * wy0;
+            let w01 = wx1 * wy0;
+            let w10 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let i00 = row0 + sx0 * 4;
+            let i01 = row0 + sx1 * 4;
+            let i10 = row1 + sx0 * 4;
+            let i11 = row1 + sx1 * 4;
+            let di = dst_row + dx * 4;
+
+            dst[di] = ((src[i00] as usize * w00
+                + src[i01] as usize * w01
+                + src[i10] as usize * w10
+                + src[i11] as usize * w11
+                + 32768)
+                >> 16) as u8;
+            dst[di + 1] = ((src[i00 + 1] as usize * w00
+                + src[i01 + 1] as usize * w01
+                + src[i10 + 1] as usize * w10
+                + src[i11 + 1] as usize * w11
+                + 32768)
+                >> 16) as u8;
+            dst[di + 2] = ((src[i00 + 2] as usize * w00
+                + src[i01 + 2] as usize * w01
+                + src[i10 + 2] as usize * w10
+                + src[i11 + 2] as usize * w11
+                + 32768)
+                >> 16) as u8;
+            dst[di + 3] = 255;
         }
     }
     (dst, dst_w, dst_h)
@@ -863,5 +911,117 @@ mod tests {
         );
         assert!(encoded_count >= 1);
         assert!(decoded_count >= 1);
+    }
+
+    #[test]
+    fn nv12_strided_padded_1088_and_1366_has_no_green_bar_or_chroma_shift() {
+        use crate::h264_mf::{bgra_to_nv12_strided_into, nv12_to_bgra_strided};
+        // Simula buffer H.264 1366x768 com stride 1376 e altura alinhada 784 (16px padding zerado no fim do plano Y!)
+        let vis_w = 1366u32;
+        let vis_h = 768u32;
+        let stride = 1376usize;
+        let plane_h = 784usize;
+        let uv_offset = stride * plane_h;
+        let mut bgra = vec![0u8; (vis_w * vis_h * 4) as usize];
+        // Fundo cinza escuro (B=24, G=24, R=24) + retângulo vermelho brilhante no centro
+        for y in 0..vis_h as usize {
+            for x in 0..vis_w as usize {
+                let i = (y * vis_w as usize + x) * 4;
+                if (200..400).contains(&y) && (300..700).contains(&x) {
+                    bgra[i] = 20;
+                    bgra[i + 1] = 20;
+                    bgra[i + 2] = 220;
+                    bgra[i + 3] = 255;
+                } else {
+                    bgra[i] = 24;
+                    bgra[i + 1] = 24;
+                    bgra[i + 2] = 24;
+                    bgra[i + 3] = 255;
+                }
+            }
+        }
+        // Padding preenchido com 0 (o que causava faixa verde no topo no código antigo!)
+        let mut nv12 = vec![0u8; uv_offset + stride * (plane_h / 2)];
+        bgra_to_nv12_strided_into(&bgra, vis_w, vis_h, stride, uv_offset, &mut nv12);
+
+        let mut out = Vec::new();
+        nv12_to_bgra_strided(&nv12, stride, uv_offset, vis_w, vis_h, &mut out);
+
+        // Verifica que o topo (linha 0..8) NÃO ficou verde!
+        for x in (0..vis_w as usize).step_by(17) {
+            let i = x * 4;
+            let (b, g, r) = (out[i] as i32, out[i + 1] as i32, out[i + 2] as i32);
+            assert!(
+                (g - r).abs() < 15 && (g - b).abs() < 15,
+                "topo corrompido/verde em x={x}: BGR=({b},{g},{r})"
+            );
+        }
+        // Verifica centro do retângulo vermelho (croma exatamente alinhado!)
+        let ci = (300 * vis_w as usize + 500) * 4;
+        assert!(out[ci + 2] > 180 && out[ci + 1] < 60 && out[ci] < 60);
+    }
+
+    #[test]
+    fn h264_static_and_moving_window_integrity_1080p_and_1366x768() {
+        // Testa AMBAS resoluções problemáticas (1920x1080 -> 1088 macroblock, 1366x768 -> 1376 stride)
+        for (w, h) in [(1920u32, 1080u32), (1366u32, 768u32)] {
+            let mut enc = MfH264Encoder::new(w, h, 30, 5_000_000).expect("enc init");
+            let mut dec = MfH264Decoder::new(w, h).expect("dec init");
+            let mut last_dec: Option<Vec<u8>> = None;
+            let mut last_src = vec![0u8; (w * h * 4) as usize];
+
+            for fidx in 0..14u32 {
+                // Fundo escuro (#121418) + barra estática branca no topo + janela vermelha se movendo
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let i = (y * w as usize + x) * 4;
+                        last_src[i] = 24;
+                        last_src[i + 1] = 20;
+                        last_src[i + 2] = 18;
+                        last_src[i + 3] = 255;
+                    }
+                }
+                let wx0 = 120 + (fidx as usize) * 20;
+                let wy0 = 160 + (fidx as usize) * 8;
+                for y in wy0..(wy0 + 180).min(h as usize) {
+                    for x in wx0..(wx0 + 260).min(w as usize) {
+                        let i = (y * w as usize + x) * 4;
+                        last_src[i] = 30;
+                        last_src[i + 1] = 35;
+                        last_src[i + 2] = 225;
+                        last_src[i + 3] = 255;
+                    }
+                }
+                if let Some((bytes, _)) = enc.encode_bgra(&last_src, fidx == 0).unwrap() {
+                    if let Some(bgra) = dec.decode_to_bgra(w, h, &bytes).unwrap() {
+                        last_dec = Some(bgra.to_vec());
+                    }
+                }
+            }
+            let out = last_dec.expect("deve decodificar frames");
+            // Linha 2 (topo escuro): NÃO pode ser verde!
+            let mut green_bad = 0usize;
+            for x in (16..(w as usize - 16)).step_by(8) {
+                let i = (2 * w as usize + x) * 4;
+                if (out[i + 1] as i32 - out[i + 2] as i32) > 45 {
+                    green_bad += 1;
+                }
+            }
+            assert_eq!(
+                green_bad, 0,
+                "faixa verde detectada no topo em {w}x{h} ({green_bad} amostras)"
+            );
+            // Verifica que a janela vermelha na última posição tem R dominante (croma alinhado!)
+            let cx = 120 + 13 * 20 + 100;
+            let cy = 160 + 13 * 8 + 80;
+            let ci = (cy * w as usize + cx) * 4;
+            assert!(
+                out[ci + 2] > 140 && out[ci + 1] < 90,
+                "croma deslocado em {w}x{h}: BGR=({},{},{})",
+                out[ci],
+                out[ci + 1],
+                out[ci + 2]
+            );
+        }
     }
 }

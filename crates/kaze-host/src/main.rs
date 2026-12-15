@@ -45,6 +45,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, PostMessageW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST,
     MB_YESNO, WM_CLOSE,
@@ -214,6 +217,10 @@ fn parse_args() -> Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // DPI Awareness Per-Monitor V2: captura e coordenadas sempre em pixels físicos reais (125%/150% ok)
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let args = parse_args();
     let _ = std::fs::create_dir_all(&args.data_dir);
 
@@ -1105,14 +1112,17 @@ async fn handle_session(
         }
     });
 
-    // 5) Thread de encode de vídeo
+    // 5) Thread de encode de vídeo (perfil econômico em Relay 443; alto bitrate na LAN direta)
+    let is_lan = matches!(path, TransportPath::LanQuic | TransportPath::LanTcpTls);
     let mut cur_target = adaptive.lock().await.step(NetworkTelemetry {
-        rtt_ms: if path.is_relay() { 45.0 } else { 2.0 },
+        rtt_ms: if path.is_relay() { 45.0 } else if is_lan { 1.5 } else { 25.0 },
         loss_ratio: 0.0,
         encode_ms: 2.0,
     });
     let init_bps = if path.is_relay() {
-        2_200_000
+        1_500_000
+    } else if is_lan {
+        10_000_000
     } else {
         (cfg.bitrate_kbps * 1000).min(8_000_000)
     };
@@ -1130,7 +1140,7 @@ async fn handle_session(
     let enc_kf = keyframe_req.clone();
     let enc_params_t = enc_params.clone();
     let enc_us_t = last_enc_us.clone();
-    // Em Relay 443 preferimos H.264 por ser 5-10x menor por frame do que tiles brutos
+    // Em Relay 443 e Internet usamos H.264; na LAN também H.264 HW (55+ FPS estáveis e baixa banda)
     let codec_pref = if path.is_relay() && matches!(cfg.codec_pref, CodecPreference::Auto) {
         CodecPreference::H264
     } else {
@@ -1140,6 +1150,8 @@ async fn handle_session(
         .name("kaze-encode".into())
         .spawn(move || {
             let mut encoder = HybridVideoEncoder::new(codec_pref, init_bps);
+            let mut logged_backend = false;
+            let mut awaiting_idr = false;
             while enc_running.load(Ordering::Relaxed) {
                 let (mh, tfps, quant, bps) = *enc_params_t.lock().unwrap();
                 encoder.set_bitrate_bps(bps);
@@ -1149,8 +1161,32 @@ async fn handle_session(
                 if let Some(frame) = enc_mailbox.take_latest() {
                     let t0 = Instant::now();
                     if let Ok(Some(enc)) = encoder.encode_frame(&frame, mh, tfps as u32, quant) {
+                        if !logged_backend {
+                            logged_backend = true;
+                            append_log(
+                                "kaze-host",
+                                "INFO",
+                                &format!(
+                                    "Encoder ativo: {} | {}x{} @ {} fps | {} kbps | rota={}",
+                                    encoder.active_backend_name(),
+                                    enc.width,
+                                    enc.height,
+                                    tfps,
+                                    bps / 1000,
+                                    path.label_pt()
+                                ),
+                            );
+                        }
                         enc_us_t.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        if awaiting_idr {
+                            if !enc.keyframe {
+                                encoder.request_keyframe();
+                                continue;
+                            }
+                            awaiting_idr = false;
+                        }
                         if tx_enc.try_send(enc).is_err() {
+                            awaiting_idr = true;
                             encoder.request_keyframe();
                         }
                     }
@@ -1160,9 +1196,10 @@ async fn handle_session(
             }
         })?;
 
-    // 6) Loop de envio zero-fila + ajuste ABR
+    // 6) Loop de envio zero-fila + controle de integridade H.264 (awaiting_idr) + ABR por rota
     let mut abr_interval = tokio::time::interval(Duration::from_millis(300));
     let mut dropped_streak = 0u32;
+    let mut tx_awaiting_idr = false;
     while running.load(Ordering::Relaxed) && !link.sender.is_closed() {
         if guard.is_emergency_triggered() {
             let _ = link.sender.send_control(ControlMessage::Disconnect {
@@ -1175,25 +1212,42 @@ async fn handle_session(
             _ = abr_interval.tick() => {
                 let enc_ms = last_enc_us.load(Ordering::Relaxed) as f64 / 1000.0;
                 let loss_est = if dropped_streak >= 3 { 0.08 } else { 0.0 };
-                let rtt_est = if path.is_relay() { 45.0 } else { 4.0 };
+                let rtt_est = if path.is_relay() { 45.0 } else if is_lan { 2.0 } else { 25.0 };
                 cur_target = adaptive.lock().await.step(NetworkTelemetry {
                     rtt_ms: rtt_est,
                     loss_ratio: loss_est,
                     encode_ms: enc_ms,
                 });
-                let max_cap = if path.is_relay() { 3_200_000 } else { 14_000_000 };
+                let max_cap = if path.is_relay() {
+                    1_800_000
+                } else if is_lan {
+                    16_000_000
+                } else {
+                    8_000_000
+                };
                 let target_bps = match (cur_target.max_height.unwrap_or(1080), cur_target.quant_step) {
-                    (h, 0) if h >= 2160 => 14_000_000,
-                    (h, 0) if h >= 1440 => 9_000_000,
+                    (h, 0) if h >= 2160 => 16_000_000,
+                    (h, 0) if h >= 1440 => 12_000_000,
+                    (_, 0) if is_lan => 10_000_000,
                     (_, 0) => (cfg.bitrate_kbps * 1000).min(8_000_000),
-                    (_, 1) => 3_000_000,
+                    (_, 1) => 3_500_000,
                     (_, 2) => 1_800_000,
                     _ => 1_100_000,
                 }
                 .min(max_cap);
+                let mh = if path.is_relay() {
+                    Some(cur_target.max_height.unwrap_or(720).min(720))
+                } else {
+                    cur_target.max_height
+                };
+                let tfps = if path.is_relay() {
+                    cur_target.target_fps.min(30)
+                } else {
+                    cur_target.target_fps
+                };
                 *enc_params.lock().unwrap() = (
-                    cur_target.max_height,
-                    cur_target.target_fps,
+                    mh,
+                    tfps,
                     cur_target.quant_step,
                     target_bps,
                 );
@@ -1201,6 +1255,13 @@ async fn handle_session(
             }
             maybe_enc = rx_enc.recv() => {
                 let Some(enc) = maybe_enc else { break };
+                if tx_awaiting_idr {
+                    if !enc.keyframe {
+                        keyframe_req.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    tx_awaiting_idr = false;
+                }
                 let vf = ReceivedVideoFrame {
                     frame_id: enc.frame_id,
                     capture_ts_us: enc.capture_ts_us,
@@ -1212,6 +1273,7 @@ async fn handle_session(
                 };
                 if !link.sender.try_send_video(vf) {
                     dropped_streak = dropped_streak.saturating_add(1);
+                    tx_awaiting_idr = true;
                     keyframe_req.store(true, Ordering::Relaxed);
                 }
             }
