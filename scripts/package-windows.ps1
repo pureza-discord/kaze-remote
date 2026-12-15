@@ -57,7 +57,6 @@ start "" "%~dp0kaze-host.exe"
 $zipPath = Join-Path $distDir "$portName.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path "$portDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
-Remove-Item $portDir -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Output "4) Building Inno Setup installer (KazeLink-Setup-v$Version.exe)..."
 $isccCandidates = @(
@@ -96,6 +95,7 @@ $sums += "$appHash  kaze-app.exe"
 $sums += "$hostHash  kaze-host.exe"
 $sums += "$viewerHash  kaze-viewer.exe"
 ($sums -join "`r`n") | Set-Content -Path (Join-Path $distDir 'SHA256SUMS.txt') -Encoding ASCII
+Remove-Item $portDir -Recurse -Force -ErrorAction SilentlyContinue
 
 if (-not $ReleaseNotes) {
   $ReleaseNotes = "Kaze Link v$Version - Instalador Windows e acesso remoto ultra leve."
