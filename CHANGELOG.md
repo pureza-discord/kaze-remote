@@ -4,6 +4,18 @@ Todas as entregas notáveis deste projeto serão registradas aqui, etapa por eta
 
 ---
 
+## [2.1.1] - 2026-12-16 (Correção Completa SaaS Pro do Auto-Update)
+
+### Corrigido e Reconstruído
+- **Fim do erro `SHA-256 divergente` por cache obsoleto (`sanitize_update_state`):** o estado de atualização agora valida sempre o SHA-256 real do arquivo em disco contra o manifesto atual, descartando instaladores de versões antigas (como `v1.0.3` preso em `update-state.json`) e removendo completamente o legado `apply_on_exit`.
+- **Suporte real a instalação em `C:\Program Files\KazeLink` (Elevação UAC automática):** `kaze-updater.exe` detecta automaticamente se a pasta de instalação exige permissão de administrador (`is_dir_writable`). Em instalações per-user (`%LOCALAPPDATA%\Programs\KazeLink`), atualiza 100% silencioso sem UAC; em instalações per-machine (`C:\Program Files\KazeLink`), aciona `ShellExecuteExW("runas")` aguardando o término real do instalador elevado e seu código de saída.
+- **Fim do duplo relançamento / corrida com Inno Setup (`/NOAUTOLAUNCH`):** `kaze-updater.exe` agora é o único dono do relançamento na sessão normal do usuário (`kaze-app.exe --after-update`), eliminando colisões de mutex e instâncias elevadas.
+- **Endpoint atômico `POST /api/update/start` + encerramento gracioso (`--parent-pid`):** um clique em **Atualizar e reiniciar** reseta `update-progress.json`, baixa e valida Ed25519 + SHA-256, lança `%TEMP%\kaze-updater-run-<pid>.exe` fora do Job Object e encerra `kaze-app.exe` graciosamente.
+- **Validação `--self-check` de versão exata (`KAZE_SELF_CHECK_OK=X.Y.Z`)** + rollback automático se falhar + relançamento garantido mesmo se o usuário cancelar o UAC.
+- **Checagem manual sempre atualizada:** clicar em **Verificar atualizações** ignora `ETag` em cache para nunca ficar preso em `304 Not Modified`.
+
+---
+
 ## [2.1.0] - 2026-12-16 (Etapa 1 — Qualidade > FPS > Delay: Nitidez de Texto, BT.709, 4:4:4 e Seletores Reais)
 
 ### Corrigido e Adicionado (Seção 2)

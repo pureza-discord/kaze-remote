@@ -67,7 +67,7 @@ $setupItem = Get-ChildItem -Path $dist -Filter "KazeLink-Setup-v*.exe" | Sort-Ob
 if (-not $setupItem) { throw "Nenhum KazeLink-Setup-v*.exe encontrado em $dist" }
 $setupFile = $setupItem.FullName
 $manifestFile = Join-Path $dist "latest.json"
-$argLine = "--setup `"$setupFile`" --manifest `"$manifestFile`" --install-dir `"$sandboxInstall`" --data-dir `"$sandboxData`" --relaunch-host --relaunch-headless"
+$argLine = "--setup `"$setupFile`" --manifest `"$manifestFile`" --install-dir `"$sandboxInstall`" --data-dir `"$sandboxData`" --parent-pid $($oldApp.Id) --relaunch-host --relaunch-headless"
 $procUpd = Start-Process -FilePath $updaterRun -ArgumentList $argLine -PassThru
 if (-not $procUpd.WaitForExit(45000)) {
     throw "Timeout aguardando kaze-updater.exe!"

@@ -61,26 +61,54 @@
   async function updateAndRestart(): Promise<void> {
     updBusy = true;
     updTimeoutErr = '';
-    updProgress = { phase: 'downloading', percent: 20, message: 'Baixando e verificando SHA-256 + Ed25519...' };
+    updProgress = { phase: 'downloading', percent: 15, message: 'Baixando e verificando assinatura Ed25519 + SHA-256...' };
+    let handedOff = false;
     const watchdog = setTimeout(() => {
-      updTimeoutErr = 'A atualização demorou mais de 30 s. Clique em "Abrir log" para verificar o motivo.';
-      updBusy = false;
-    }, 30_000);
+      if (!handedOff) {
+        updTimeoutErr = 'A atualização demorou mais de 45 s. Clique em "Abrir log" para verificar o motivo.';
+        updBusy = false;
+      }
+    }, 45_000);
     let iv: ReturnType<typeof setInterval> | null = null;
     try {
-      if (!updateStatus?.downloaded_verified) {
-        await onDownloadUpdate();
-      }
-      updProgress = { phase: 'installing', percent: 60, message: 'Instalando e reiniciando Kaze Link...' };
       iv = setInterval(async () => {
         try {
           const res = await fetch('/api/update/progress');
-          if (res.ok) updProgress = await res.json();
-        } catch {}
-      }, 450);
-      await onApplyUpdate('now');
+          if (res.ok) {
+            const p = await res.json();
+            updProgress = p;
+            if (p.done && !p.ok) {
+              updTimeoutErr = p.message || 'Falha ao atualizar. Clique em "Abrir log".';
+              updBusy = false;
+              clearTimeout(watchdog);
+              if (iv) clearInterval(iv);
+            }
+          }
+        } catch {
+          // O kaze-app.exe encerrou graciosamente para o kaze-updater.exe instalar e relançar!
+          if (handedOff) {
+            updProgress = {
+              phase: 'installing',
+              percent: 82,
+              message: 'Instalando nova versão... O Kaze Link vai reabrir sozinho em instantes.',
+            };
+          }
+        }
+      }, 350);
+
+      const res = await fetch('/api/update/start', { method: 'POST' });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(txt || `Erro HTTP ${res.status}`);
+      }
+      handedOff = true;
+      updProgress = {
+        phase: 'installing',
+        percent: 55,
+        message: 'Instalador verificado! Aplicando atualização e reiniciando automaticamente...',
+      };
     } catch (e) {
-      updTimeoutErr = String(e);
+      updTimeoutErr = e instanceof Error ? e.message : String(e);
       updBusy = false;
       clearTimeout(watchdog);
       if (iv) clearInterval(iv);

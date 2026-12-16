@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Atualizador independente do Kaze Link (`kaze-updater.exe`):
-//! - Verifica assinatura Ed25519 + SHA-256 do instalador antes de qualquer alteração
-//! - Registra log completo em `%APPDATA%\KazeLink\logs\update.log` e progresso em `update-progress.json`
-//! - Encerra todos os processos Kaze Link com segurança e libera teclas modificadoras (`release_stuck_modifier_keys`)
-//! - Cria backup da versão atual, executa instalador em modo `/VERYSILENT`, valida `--self-check`
-//! - Rollback automático caso a instalação ou `--self-check` falhe
-//! - Relança automaticamente o `kaze-app.exe` (com `--auto-start-host` se o Host estava ativo antes!)
+//! Atualizador independente SaaS Pro do Kaze Link (`kaze-updater.exe`):
+//! - Verifica assinatura Ed25519 + SHA-256 do instalador antes de encerrar o app
+//! - Aguarda encerramento limpo do processo pai (`--parent-pid`) antes de fallback `taskkill /F`
+//! - Libera teclas modificadoras (`release_stuck_modifier_keys`) para nunca travar o teclado local
+//! - Detecta automaticamente se `install_dir` requer elevação UAC (`C:\Program Files\KazeLink`):
+//!     * Pasta gravável (per-user): executa `/CURRENTUSER /VERYSILENT /NOAUTOLAUNCH` sem UAC
+//!     * Pasta protegida (Program Files): eleva via `ShellExecuteExW("runas")` com `/ALLUSERS /VERYSILENT /NOAUTOLAUNCH`
+//! - Valida `--self-check` com versão exata instalada (`KAZE_SELF_CHECK_OK=X.Y.Z`) + rollback automático
+//! - É o ÚNICO responsável por relançar `kaze-app.exe --after-update` na sessão normal do usuário (sem corrida com o Inno Setup!)
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -22,6 +24,17 @@ use kaze_features::updater::{
 use kaze_input::release_stuck_modifier_keys;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
     let bytes = fs::read(path)?;
@@ -32,9 +45,6 @@ fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
     }
     Ok(s)
 }
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 #[derive(Serialize)]
 struct UpdateProgress {
@@ -73,7 +83,24 @@ fn write_progress(data_dir: &Path, phase: &str, percent: u8, message: &str, done
         updated_at_unix: now_unix(),
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(&p) {
-        let _ = fs::write(data_dir.join("update-progress.json"), bytes);
+        let tmp = data_dir.join("update-progress.json.tmp");
+        let dst = data_dir.join("update-progress.json");
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp, &dst).or_else(|_| fs::write(&dst, &bytes));
+        }
+    }
+}
+
+/// Aguarda até `timeout_ms` pelo encerramento gracioso do processo pai (`kaze-app.exe`).
+fn wait_for_parent_exit(parent_pid: u32, timeout_ms: u32) {
+    if parent_pid == 0 {
+        return;
+    }
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
+            let _ = WaitForSingleObject(handle, timeout_ms);
+            let _ = CloseHandle(handle);
+        }
     }
 }
 
@@ -90,7 +117,7 @@ fn kill_all_kaze_targets(data_dir: &Path) {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
-    // Fecha apenas o Edge isolado da UI do Kaze Link
+    // Fecha apenas o perfil WebView/Edge isolado da UI do Kaze Link (nunca toca no Kaze Launcher nem no navegador do usuário)
     let _ = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -101,8 +128,68 @@ fn kill_all_kaze_targets(data_dir: &Path) {
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    // Garante que nenhuma tecla modificadora ficou presa após encerrar kaze-host.exe
     release_stuck_modifier_keys();
+}
+
+/// Verifica se o usuário atual tem permissão de escrita em `install_dir` (sem precisar de UAC).
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".kaze-write-probe-{}", std::process::id()));
+    match OpenOptions::new().create(true).write(true).open(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Executa o instalador com elevação UAC (`ShellExecuteExW` com verbo `"runas"`) e aguarda conclusão.
+fn run_elevated_installer(setup_path: &Path, args: &[String]) -> Result<u32, String> {
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let quote_arg = |a: &str| -> String {
+        if a.contains(' ') || a.contains('\t') {
+            format!("\"{a}\"")
+        } else {
+            a.to_string()
+        }
+    };
+    let params_str = args
+        .iter()
+        .map(|a| quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let verb_w = to_wide("runas");
+    let file_w = to_wide(&setup_path.to_string_lossy());
+    let params_w = to_wide(&params_str);
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb_w.as_ptr()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    unsafe {
+        if let Err(e) = ShellExecuteExW(&mut sei) {
+            return Err(format!("Elevação UAC recusada ou falhou: {e}"));
+        }
+        if sei.hProcess.is_invalid() {
+            return Err("ShellExecuteExW não retornou handle de processo do instalador".into());
+        }
+        let wait_res = WaitForSingleObject(sei.hProcess, 180_000);
+        let mut exit_code: u32 = 1;
+        let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        let _ = CloseHandle(sei.hProcess);
+        if wait_res != WAIT_OBJECT_0 {
+            return Err("Tempo limite de 180s excedido aguardando instalador elevado".into());
+        }
+        Ok(exit_code)
+    }
 }
 
 fn backup_install_dir(install_dir: &Path, backup_dir: &Path) {
@@ -137,7 +224,13 @@ fn restore_backup(backup_dir: &Path, install_dir: &Path) {
     }
 }
 
-fn relaunch_app(install_dir: &Path, relaunch_host: bool, headless: bool, data_dir: &Path) {
+fn relaunch_app(
+    install_dir: &Path,
+    relaunch_host: bool,
+    headless: bool,
+    after_update: bool,
+    data_dir: &Path,
+) {
     let app_exe = install_dir.join("kaze-app.exe");
     if !app_exe.exists() {
         log_update(
@@ -148,6 +241,9 @@ fn relaunch_app(install_dir: &Path, relaunch_host: bool, headless: bool, data_di
         return;
     }
     let mut cmd = Command::new(&app_exe);
+    if after_update {
+        cmd.arg("--after-update");
+    }
     if relaunch_host {
         cmd.arg("--auto-start-host");
     }
@@ -155,17 +251,19 @@ fn relaunch_app(install_dir: &Path, relaunch_host: bool, headless: bool, data_di
         cmd.arg("--headless").arg("--no-auto-check");
     }
     match cmd
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
     {
         Ok(child) => log_update(
             data_dir,
             "INFO",
             &format!(
-                "Relançado {} (PID={}, auto_start_host={})",
+                "Relançado {} (PID={}, after_update={}, auto_start_host={}, headless={})",
                 app_exe.display(),
                 child.id(),
-                relaunch_host
+                after_update,
+                relaunch_host,
+                headless
             ),
         ),
         Err(e) => log_update(
@@ -182,6 +280,7 @@ fn main() -> anyhow::Result<()> {
     let mut install_dir = PathBuf::new();
     let mut data_dir = app_data_dir();
     let mut pubkey_override: Option<String> = None;
+    let mut parent_pid: u32 = 0;
     let mut relaunch_app_flag = true;
     let mut relaunch_host_flag = false;
     let mut relaunch_headless = false;
@@ -199,6 +298,9 @@ fn main() -> anyhow::Result<()> {
                     pubkey_override = Some(v);
                 }
             }
+            "--parent-pid" => {
+                parent_pid = it.next().unwrap_or_default().parse().unwrap_or(0);
+            }
             "--no-relaunch" => relaunch_app_flag = false,
             "--relaunch-host" => relaunch_host_flag = true,
             "--relaunch-headless" => relaunch_headless = true,
@@ -210,18 +312,26 @@ fn main() -> anyhow::Result<()> {
         &data_dir,
         "INFO",
         &format!(
-            "=== Iniciando kaze-updater.exe | setup={} | install_dir={} | relaunch_host={} ===",
+            "=== Iniciando kaze-updater.exe | setup={} | install_dir={} | parent_pid={} | relaunch_host={} ===",
             setup_path.display(),
             install_dir.display(),
+            parent_pid,
             relaunch_host_flag
         ),
     );
-    write_progress(&data_dir, "verifying", 10, "Verificando assinatura Ed25519 e SHA-256...", false, true);
+    write_progress(
+        &data_dir,
+        "verifying",
+        45,
+        "Verificando assinatura Ed25519 e integridade SHA-256...",
+        false,
+        true,
+    );
 
     let raw = fs::read_to_string(&manifest_path)?;
     let manifest: UpdateManifest = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))?;
 
-    // 1) Verificação criptográfica obrigatória (Ed25519 + SHA-256)
+    // 1) Verificação criptográfica obrigatória (Ed25519 + SHA-256) ANTES de encerrar o app!
     let pubkey = pubkey_override
         .as_deref()
         .unwrap_or(OFFICIAL_UPDATE_PUBLIC_KEY_HEX);
@@ -244,62 +354,98 @@ fn main() -> anyhow::Result<()> {
     log_update(
         &data_dir,
         "INFO",
-        &format!("Integridade OK (Ed25519 + SHA-256={actual_sha}) para v{}", manifest.version),
+        &format!(
+            "Integridade OK (Ed25519 + SHA-256={actual_sha}) para v{}",
+            manifest.version
+        ),
     );
 
-    // 2) Encerra todos os processos do Kaze Link com segurança e faz backup
-    write_progress(&data_dir, "closing", 30, "Encerrando Kaze Link e preparando backup...", false, true);
-    std::thread::sleep(Duration::from_millis(350));
-    kill_all_kaze_targets(&data_dir);
-    std::thread::sleep(Duration::from_millis(500));
-
-    let backup_dir = data_dir.join("backup-prev");
-    backup_install_dir(&install_dir, &backup_dir);
-    log_update(&data_dir, "INFO", &format!("Backup salvo em {}", backup_dir.display()));
-
-    // 3) Executa instalador em modo silencioso
+    // 2) Aguarda encerramento gracioso do app pai, encerra processos restantes e cria backup
     write_progress(
         &data_dir,
-        "installing",
-        60,
-        &format!("Instalando Kaze Link v{}...", manifest.version),
+        "closing",
+        58,
+        "Encerrando Kaze Link com segurança...",
         false,
         true,
     );
-    let install_lower = install_dir.to_string_lossy().to_ascii_lowercase();
-    let mode_arg = if install_lower.contains("\\program files") {
-        "/ALLUSERS"
-    } else {
-        "/CURRENTUSER"
-    };
-    let inno_log = data_dir.join("logs").join("inno-setup.log");
-    let log_arg = format!("/LOG={}", inno_log.display());
-    let dir_arg = format!("/DIR={}", install_dir.display());
+    wait_for_parent_exit(parent_pid, 3500);
+    kill_all_kaze_targets(&data_dir);
+    std::thread::sleep(Duration::from_millis(600));
+
+    let backup_dir = data_dir.join("backup-prev");
+    backup_install_dir(&install_dir, &backup_dir);
     log_update(
         &data_dir,
         "INFO",
-        &format!("Executando instalador silencioso ({mode_arg}, dir={})", install_dir.display()),
+        &format!("Backup salvo em {}", backup_dir.display()),
     );
-    let status = Command::new(&setup_path)
-        .args([
-            mode_arg,
-            "/SP-",
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/CLOSEAPPLICATIONS",
-            &log_arg,
-            &dir_arg,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
 
-    let install_ok = matches!(status, Ok(s) if s.success());
-    log_update(&data_dir, "INFO", &format!("Resultado do instalador: install_ok={install_ok} ({status:?})"));
+    // 3) Detecta automaticamente se a pasta de instalação exige elevação UAC (ex.: C:\Program Files\KazeLink)
+    let writable = is_dir_writable(&install_dir);
+    let mode_arg = if writable { "/CURRENTUSER" } else { "/ALLUSERS" };
+    let inno_log = data_dir.join("logs").join("inno-setup.log");
+    let args = vec![
+        mode_arg.to_string(),
+        "/SP-".to_string(),
+        "/VERYSILENT".to_string(),
+        "/SUPPRESSMSGBOXES".to_string(),
+        "/NORESTART".to_string(),
+        "/CLOSEAPPLICATIONS".to_string(),
+        "/NOAUTOLAUNCH".to_string(),
+        format!("/LOG={}", inno_log.display()),
+        format!("/DIR={}", install_dir.display()),
+    ];
 
-    // 4) Valida nova versão com --self-check
-    write_progress(&data_dir, "self_check", 85, "Validando nova versão (--self-check)...", false, true);
+    let install_msg = if writable {
+        format!("Instalando Kaze Link v{}...", manifest.version)
+    } else {
+        format!(
+            "Instalando Kaze Link v{} (confirme o aviso de administrador do Windows)...",
+            manifest.version
+        )
+    };
+    write_progress(&data_dir, "installing", 72, &install_msg, false, true);
+    log_update(
+        &data_dir,
+        "INFO",
+        &format!(
+            "Executando instalador silencioso ({mode_arg}, writable={writable}, dir={})",
+            install_dir.display()
+        ),
+    );
+
+    let install_result: Result<u32, String> = if writable {
+        match Command::new(&setup_path)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+        {
+            Ok(st) => Ok(st.code().unwrap_or(1) as u32),
+            Err(e) => Err(format!("Falha ao executar instalador: {e}")),
+        }
+    } else {
+        run_elevated_installer(&setup_path, &args)
+    };
+
+    let install_ok = matches!(install_result, Ok(0));
+    log_update(
+        &data_dir,
+        "INFO",
+        &format!("Resultado do instalador: install_ok={install_ok} ({install_result:?})"),
+    );
+
+    // 4) Valida nova versão com --self-check (exige versão exata!)
+    write_progress(
+        &data_dir,
+        "self_check",
+        88,
+        "Validando nova versão (--self-check)...",
+        false,
+        true,
+    );
     let new_app = install_dir.join("kaze-app.exe");
+    let expected_marker = format!("KAZE_SELF_CHECK_OK={}", manifest.version.trim());
     let check_out = if install_ok && new_app.exists() {
         Command::new(&new_app)
             .arg("--self-check")
@@ -311,50 +457,57 @@ fn main() -> anyhow::Result<()> {
     };
 
     let self_check_ok = check_out.as_ref().is_some_and(|o| {
-        o.status.success()
-            && String::from_utf8_lossy(&o.stdout).contains("KAZE_SELF_CHECK_OK=")
+        let out_s = String::from_utf8_lossy(&o.stdout);
+        o.status.success() && out_s.contains(&expected_marker)
     });
 
     let mut st = load_update_state(&data_dir);
 
     if !self_check_ok {
+        let err_detail = match &install_result {
+            Err(e) => e.clone(),
+            Ok(code) if *code != 0 => format!("Instalador retornou código {code} (veja inno-setup.log)"),
+            _ => format!(
+                "Self-check da v{} falhou (esperado '{}', obtido '{}')",
+                manifest.version,
+                expected_marker,
+                check_out
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default()
+            ),
+        };
         log_update(
             &data_dir,
             "WARN",
-            &format!("Self-check falhou para v{} — executando ROLLBACK automático!", manifest.version),
+            &format!("Atualização falhou ({err_detail}) — executando ROLLBACK/recuperação!"),
         );
-        write_progress(
-            &data_dir,
-            "rollback",
-            92,
-            "Nova versão falhou ao iniciar — restaurando versão anterior...",
-            false,
-            false,
-        );
-        restore_backup(&backup_dir, &install_dir);
-        st.last_rollback = Some(format!(
-            "Versão {} falhou no self-check e foi revertida com segurança.",
-            manifest.version
-        ));
+        if writable {
+            write_progress(
+                &data_dir,
+                "rollback",
+                94,
+                "Restaurando versão anterior...",
+                false,
+                false,
+            );
+            restore_backup(&backup_dir, &install_dir);
+        }
+        st.last_rollback = Some(err_detail.clone());
+        st.last_error = Some(err_detail.clone());
         st.apply_on_exit = false;
         st.downloaded_setup_path = None;
         st.verified = false;
         let _ = save_update_state(&data_dir, &st);
-        write_progress(
-            &data_dir,
-            "rolled_back",
-            100,
-            "Versão anterior restaurada com sucesso.",
-            true,
-            false,
-        );
+        write_progress(&data_dir, "failed", 100, &err_detail, true, false);
+        // Sempre relança a versão anterior para o usuário nunca ficar sem app aberto!
         if relaunch_app_flag {
-            relaunch_app(&install_dir, relaunch_host_flag, relaunch_headless, &data_dir);
+            relaunch_app(&install_dir, relaunch_host_flag, relaunch_headless, false, &data_dir);
         }
         return Ok(());
     }
 
-    // 5) Sucesso! Salva Novidades, limpa backup e relança automaticamente!
+    // 5) Sucesso! Salva Novidades, limpa backup/setup antigo e relança automaticamente!
     log_update(
         &data_dir,
         "INFO",
@@ -373,8 +526,13 @@ fn main() -> anyhow::Result<()> {
     st.verified = false;
     st.apply_on_exit = false;
     st.last_error = None;
+    st.last_rollback = None;
     let _ = save_update_state(&data_dir, &st);
     let _ = fs::remove_dir_all(&backup_dir);
+    // Só remove o instalador se ele estiver dentro do cache de updates em %APPDATA% (nunca apaga arquivos de dist/ ou Downloads!)
+    if setup_path.starts_with(data_dir.join("updates")) {
+        let _ = fs::remove_file(&setup_path);
+    }
     write_progress(
         &data_dir,
         "completed",
@@ -385,7 +543,13 @@ fn main() -> anyhow::Result<()> {
     );
 
     if relaunch_app_flag {
-        relaunch_app(&install_dir, relaunch_host_flag, relaunch_headless, &data_dir);
+        relaunch_app(
+            &install_dir,
+            relaunch_host_flag,
+            relaunch_headless,
+            true,
+            &data_dir,
+        );
     }
     log_update(&data_dir, "INFO", "=== Atualização concluída com sucesso ===");
     Ok(())

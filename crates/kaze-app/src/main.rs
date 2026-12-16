@@ -36,9 +36,9 @@ use kaze_features::social::{
 };
 use kaze_features::updater::{
     apply_verified_update_with_rollback, check_for_update, download_and_verify_setup,
-    load_update_state, next_check_delay_with_jitter, now_unix, save_update_state, CheckOutcome,
-    UpdateChannel, UpdateManifest, UpdateState, WhatsNewEntry, DEFAULT_CHECK_INTERVAL_SECS,
-    DEFAULT_JITTER_MAX_SECS,
+    load_update_state, next_check_delay_with_jitter, now_unix, sanitize_update_state,
+    save_update_state, verify_file_sha256, CheckOutcome, UpdateChannel, UpdateManifest,
+    UpdateState, WhatsNewEntry, DEFAULT_CHECK_INTERVAL_SECS, DEFAULT_JITTER_MAX_SECS,
 };
 use kaze_features::wol::send_wake_on_lan;
 use kaze_net::{
@@ -382,6 +382,9 @@ async fn main() -> anyhow::Result<()> {
     let app_state = load_state(&state_path);
     let mut update_state = load_update_state(&user_data);
     update_state.channel = UpdateChannel::from_str_lossy(&app_state.settings.update_channel);
+    if sanitize_update_state(env!("CARGO_PKG_VERSION"), &mut update_state) {
+        let _ = save_update_state(&user_data, &update_state);
+    }
     let hw = probe_hardware_encoders();
     let hw_encoder = hw
         .adapter_encoders
@@ -525,7 +528,6 @@ async fn main() -> anyhow::Result<()> {
                     if let Some(mut c) = g.host_child.take() {
                         let _ = c.kill();
                     }
-                    maybe_launch_on_exit_update(&g);
                 }
                 cleanup_all_kaze_processes(&ud_exit);
             }),
@@ -993,7 +995,6 @@ async fn handle_api(
             if let Some(mut c) = g.host_child.take() {
                 let _ = c.kill();
             }
-            maybe_launch_on_exit_update(&g);
             let ud = g.user_data.clone();
             drop(g);
             tokio::spawn(async move {
@@ -1519,17 +1520,17 @@ async fn handle_api(
         }
         ("POST", "/api/update/check") => {
             let ch = g.update_state.channel;
-            let etag = g.update_state.etag.clone();
             let url = g.update_manifest_url.clone();
             let pk = g.update_pubkey.clone();
             let user_data = g.user_data.clone();
             drop(g);
 
+            // Checagem manual sempre ignora ETag em cache para trazer a Release mais recente imediatamente!
             let res = tokio::task::spawn_blocking(move || {
                 check_for_update(
                     env!("CARGO_PKG_VERSION"),
                     ch,
-                    etag.as_deref(),
+                    None,
                     url.as_deref(),
                     pk.as_deref(),
                 )
@@ -1544,6 +1545,8 @@ async fn handle_api(
                 }
                 Ok(Ok(CheckOutcome::UpToDate)) => {
                     g2.update_state.available = None;
+                    g2.update_state.downloaded_setup_path = None;
+                    g2.update_state.verified = false;
                     g2.update_state.last_error = None;
                 }
                 Ok(Ok(CheckOutcome::UpdateAvailable { manifest, etag })) => {
@@ -1560,10 +1563,112 @@ async fn handle_api(
                     g2.update_state.last_error = Some(e.to_string());
                 }
             }
+            sanitize_update_state(env!("CARGO_PKG_VERSION"), &mut g2.update_state);
             let _ = save_update_state(&user_data, &g2.update_state);
             let hr = g2.host_child.is_some();
             let dto = build_update_dto(&g2, hr);
             ("200 OK", "application/json", serde_json::to_vec(&dto).unwrap())
+        }
+        ("POST", "/api/update/start") => {
+            // Fluxo atômico SaaS Pro (1 clique): reseta progresso -> baixa/valida Ed25519+SHA-256 -> lança kaze-updater -> encerra graciosamente
+            let active_sess = host_running
+                && read_host_status(&g.user_data)
+                    .map(|s| s.state == "connected")
+                    .unwrap_or(false);
+            if active_sess {
+                return (
+                    "409 Conflict",
+                    "text/plain",
+                    b"Sessao ativa conectada em andamento: encerre a sessao antes de atualizar.".to_vec(),
+                );
+            }
+            let Some(manifest) = g.update_state.available.clone() else {
+                return ("400 Bad Request", "text/plain", b"nenhuma atualizacao disponivel".to_vec());
+            };
+            let allow_local = g.update_manifest_url.is_some();
+            let pk = g.update_pubkey.clone();
+            let user_data = g.user_data.clone();
+            let updates_dir = user_data.join("updates");
+            write_app_update_progress(
+                &user_data,
+                "downloading",
+                15,
+                &format!("Baixando Kaze Link v{}...", manifest.version),
+                false,
+                true,
+            );
+            drop(g);
+
+            let m_dl = manifest.clone();
+            let dl_res = tokio::task::spawn_blocking(move || {
+                download_and_verify_setup(&m_dl, &updates_dir, allow_local, pk.as_deref())
+            })
+            .await;
+
+            let setup_path = match dl_res {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    let msg = format!("Falha ao baixar/verificar v{}: {e}", manifest.version);
+                    write_app_update_progress(&user_data, "failed", 100, &msg, true, false);
+                    let mut g2 = rt.lock().await;
+                    g2.update_state.downloaded_setup_path = None;
+                    g2.update_state.verified = false;
+                    g2.update_state.last_error = Some(msg.clone());
+                    let _ = save_update_state(&user_data, &g2.update_state);
+                    return ("422 Unprocessable Entity", "text/plain", msg.into_bytes());
+                }
+                Err(e) => {
+                    let msg = format!("Erro interno no download: {e}");
+                    write_app_update_progress(&user_data, "failed", 100, &msg, true, false);
+                    return ("500 Internal Server Error", "text/plain", msg.into_bytes());
+                }
+            };
+
+            let setup_str = setup_path.to_string_lossy().into_owned();
+            write_app_update_progress(
+                &user_data,
+                "launching",
+                40,
+                &format!("Assinatura verificada! Iniciando atualizador para v{}...", manifest.version),
+                false,
+                true,
+            );
+
+            let mut g2 = rt.lock().await;
+            g2.update_state.downloaded_setup_path = Some(setup_str.clone());
+            g2.update_state.verified = true;
+            g2.update_state.last_error = None;
+            let _ = save_update_state(&user_data, &g2.update_state);
+            let relaunch_host = g2.host_child.is_some();
+            let spawned = launch_external_updater(&g2, &setup_str, &manifest, relaunch_host);
+            let ud_exit = g2.user_data.clone();
+            drop(g2);
+
+            if spawned {
+                let rt_exit = rt.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    if let Ok(mut gx) = rt_exit.try_lock() {
+                        if let Some(mut c) = gx.host_child.take() {
+                            let _ = c.kill();
+                        }
+                    }
+                    let _ = std::fs::remove_file(ud_exit.join("app-url.txt"));
+                    std::process::exit(0);
+                });
+                return (
+                    "202 Accepted",
+                    "application/json",
+                    serde_json::to_vec(&serde_json::json!({
+                        "applying": true,
+                        "message": "Atualizador iniciado! O Kaze Link será atualizado e reaberto automaticamente."
+                    }))
+                    .unwrap(),
+                );
+            }
+            let msg = "Falha ao iniciar kaze-updater.exe".to_string();
+            write_app_update_progress(&user_data, "failed", 100, &msg, true, false);
+            ("500 Internal Server Error", "text/plain", msg.into_bytes())
         }
         ("POST", "/api/update/download") => {
             let Some(manifest) = g.update_state.available.clone() else {
@@ -1573,6 +1678,14 @@ async fn handle_api(
             let pk = g.update_pubkey.clone();
             let user_data = g.user_data.clone();
             let updates_dir = user_data.join("updates");
+            write_app_update_progress(
+                &user_data,
+                "downloading",
+                20,
+                &format!("Baixando Kaze Link v{}...", manifest.version),
+                false,
+                true,
+            );
             drop(g);
 
             let res = tokio::task::spawn_blocking(move || {
@@ -1592,11 +1705,13 @@ async fn handle_api(
                     ("200 OK", "application/json", serde_json::to_vec(&dto).unwrap())
                 }
                 Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    write_app_update_progress(&user_data, "failed", 100, &msg, true, false);
                     g2.update_state.downloaded_setup_path = None;
                     g2.update_state.verified = false;
-                    g2.update_state.last_error = Some(e.to_string());
+                    g2.update_state.last_error = Some(msg.clone());
                     let _ = save_update_state(&user_data, &g2.update_state);
-                    ("422 Unprocessable Entity", "text/plain", e.to_string().into_bytes())
+                    ("422 Unprocessable Entity", "text/plain", msg.into_bytes())
                 }
                 Err(e) => ("500 Internal Server Error", "text/plain", e.to_string().into_bytes()),
             }
@@ -1610,15 +1725,13 @@ async fn handle_api(
                 return (
                     "409 Conflict",
                     "text/plain",
-                    b"Sessao ativa conectada em andamento: encerre a sessao ou escolha Aplicar ao fechar.".to_vec(),
+                    b"Sessao ativa conectada em andamento: encerre a sessao antes de atualizar.".to_vec(),
                 );
             }
             let Ok(req) = serde_json::from_slice::<ApplyReq>(body) else {
                 return ("400 Bad Request", "text/plain", b"modo invalido".to_vec());
             };
             if req.mode == "on_exit" {
-                g.update_state.apply_on_exit = true;
-                let _ = save_update_state(&g.user_data, &g.update_state);
                 let dto = build_update_dto(&g, false);
                 return ("200 OK", "application/json", serde_json::to_vec(&dto).unwrap());
             }
@@ -1628,11 +1741,40 @@ async fn handle_api(
             let Some(manifest) = g.update_state.available.clone() else {
                 return ("400 Bad Request", "text/plain", b"manifesto ausente".to_vec());
             };
+            // Valida SHA-256 antes de lançar o updater para nunca rodar setup obsoleto!
+            if !verify_file_sha256(std::path::Path::new(&setup_str), &manifest.windows_setup_sha256).unwrap_or(false) {
+                g.update_state.downloaded_setup_path = None;
+                g.update_state.verified = false;
+                let _ = save_update_state(&g.user_data, &g.update_state);
+                let msg = "Arquivo de atualização obsoleto ou corrompido. Clique em 'Atualizar e reiniciar' novamente.";
+                write_app_update_progress(&g.user_data, "failed", 100, msg, true, false);
+                return ("422 Unprocessable Entity", "text/plain", msg.as_bytes().to_vec());
+            }
+            write_app_update_progress(
+                &g.user_data,
+                "launching",
+                40,
+                &format!("Iniciando atualizador para v{}...", manifest.version),
+                false,
+                true,
+            );
             let relaunch_host = host_running;
             let spawned = launch_external_updater(&g, &setup_str, &manifest, relaunch_host);
+            let ud_exit = g.user_data.clone();
             drop(g);
 
             if spawned {
+                let rt_exit = rt.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    if let Ok(mut gx) = rt_exit.try_lock() {
+                        if let Some(mut c) = gx.host_child.take() {
+                            let _ = c.kill();
+                        }
+                    }
+                    let _ = std::fs::remove_file(ud_exit.join("app-url.txt"));
+                    std::process::exit(0);
+                });
                 return (
                     "202 Accepted",
                     "application/json",
@@ -1733,7 +1875,34 @@ async fn run_update_check_locked(rt: &Arc<Mutex<AppRuntime>>) {
             g.update_state.etag = Some(t);
         }
     }
+    sanitize_update_state(env!("CARGO_PKG_VERSION"), &mut g.update_state);
     let _ = save_update_state(&user_data, &g.update_state);
+}
+
+fn write_app_update_progress(
+    user_data: &std::path::Path,
+    phase: &str,
+    percent: u8,
+    message: &str,
+    done: bool,
+    ok: bool,
+) {
+    let _ = std::fs::create_dir_all(user_data);
+    let payload = serde_json::json!({
+        "phase": phase,
+        "percent": percent,
+        "message": message,
+        "done": done,
+        "ok": ok,
+        "updated_at_unix": now_unix()
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+        let tmp = user_data.join("update-progress.json.tmp");
+        let dst = user_data.join("update-progress.json");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst).or_else(|_| std::fs::write(&dst, &bytes));
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1790,7 +1959,8 @@ fn launch_external_updater(
     let _ = std::fs::write(&helper_manifest, serde_json::to_vec(manifest).unwrap_or_default());
 
     let updater_src = install_dir.join("kaze-updater.exe");
-    let updater_run = std::env::temp_dir().join("kaze-updater-run.exe");
+    let updater_run = std::env::temp_dir().join(format!("kaze-updater-run-{}.exe", std::process::id()));
+    let parent_pid = std::process::id().to_string();
     if updater_src.exists() && std::fs::copy(&updater_src, &updater_run).is_ok() {
         let mut cmd = Command::new(&updater_run);
         cmd.arg("--setup")
@@ -1800,7 +1970,9 @@ fn launch_external_updater(
             .arg("--install-dir")
             .arg(&install_dir)
             .arg("--data-dir")
-            .arg(&g.user_data);
+            .arg(&g.user_data)
+            .arg("--parent-pid")
+            .arg(&parent_pid);
         if let Some(ref pk) = g.update_pubkey {
             cmd.arg("--pubkey").arg(pk);
         }
@@ -1830,19 +2002,6 @@ fn launch_external_updater(
             .is_ok();
     }
     false
-}
-
-fn maybe_launch_on_exit_update(g: &AppRuntime) {
-    if !g.update_state.apply_on_exit || !g.update_state.verified {
-        return;
-    }
-    let Some(setup_str) = g.update_state.downloaded_setup_path.as_deref() else {
-        return;
-    };
-    let Some(manifest) = g.update_state.available.as_ref() else {
-        return;
-    };
-    let _ = launch_external_updater(g, setup_str, manifest, g.host_child.is_some());
 }
 
 /// Encerra instâncias zumbis anteriores de `kaze-app.exe` (exceto o PID atual) + `kaze-host.exe`.

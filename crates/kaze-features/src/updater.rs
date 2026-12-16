@@ -8,9 +8,12 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rand::Rng;
@@ -292,6 +295,39 @@ pub fn save_update_state(user_data: &Path, state: &UpdateState) -> Result<(), Up
     Ok(())
 }
 
+/// Limpa qualquer estado obsoleto de atualização ao iniciar o app ou ao receber um novo manifesto.
+/// Garante que `downloaded_setup_path` NUNCA aponte para um instalador de versão antiga com SHA-256 diferente!
+pub fn sanitize_update_state(current_version: &str, state: &mut UpdateState) -> bool {
+    let mut changed = false;
+    // Removemos "aplicar ao fechar" legado para nunca disparar updates inesperados ao sair do app
+    if state.apply_on_exit {
+        state.apply_on_exit = false;
+        changed = true;
+    }
+    if let Some(ref avail) = state.available {
+        if !is_newer_version(current_version, &avail.version) {
+            state.available = None;
+            state.downloaded_setup_path = None;
+            state.verified = false;
+            changed = true;
+        } else if let Some(ref p) = state.downloaded_setup_path {
+            let path = Path::new(p);
+            let valid = path.exists()
+                && verify_file_sha256(path, &avail.windows_setup_sha256).unwrap_or(false);
+            if !valid {
+                state.downloaded_setup_path = None;
+                state.verified = false;
+                changed = true;
+            }
+        }
+    } else if state.downloaded_setup_path.is_some() || state.verified {
+        state.downloaded_setup_path = None;
+        state.verified = false;
+        changed = true;
+    }
+    changed
+}
+
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
     prerelease: bool,
@@ -334,10 +370,13 @@ fn curl_get_with_etag(
     let body_path = tmp.join("body.bin");
 
     let mut cmd = Command::new("curl.exe");
-    cmd.arg("-sS")
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg("-sS")
         .arg("-L")
-        .arg("--max-time")
+        .arg("--connect-timeout")
         .arg("15")
+        .arg("--max-time")
+        .arg("25")
         .arg("-H")
         .arg(format!("User-Agent: KazeLink-Updater/{current_version}"))
         .arg("-H")
@@ -483,11 +522,35 @@ pub fn download_and_verify_setup(
     let out_path = dest_dir.join(format!("KazeLink-Setup-v{safe_ver}.exe"));
     let part_path = dest_dir.join(format!("KazeLink-Setup-v{safe_ver}.exe.part"));
 
+    // Cache hit seguro: só reaproveita arquivo local se o SHA-256 bater 100% com o manifesto atual!
+    if out_path.exists() && verify_file_sha256(&out_path, &manifest.windows_setup_sha256).unwrap_or(false) {
+        return Ok(out_path);
+    }
+
+    // Limpa instaladores antigos na pasta updates para não acumular lixo
+    if let Ok(rd) = fs::read_dir(dest_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p != out_path
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("KazeLink-Setup-") && (n.ends_with(".exe") || n.ends_with(".part")))
+            {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
     let mut cmd = Command::new("curl.exe");
-    cmd.arg("-sS")
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg("-sS")
         .arg("-L")
+        .arg("--retry")
+        .arg("2")
+        .arg("--connect-timeout")
+        .arg("15")
         .arg("--max-time")
-        .arg("120")
+        .arg("180")
         .arg("-o")
         .arg(&part_path)
         .arg("-w")
@@ -707,5 +770,36 @@ mod tests {
             assert!(d.as_secs() >= DEFAULT_CHECK_INTERVAL_SECS);
             assert!(d.as_secs() <= DEFAULT_CHECK_INTERVAL_SECS + DEFAULT_JITTER_MAX_SECS);
         }
+    }
+
+    #[test]
+    fn sanitize_clears_stale_setup_and_apply_on_exit() {
+        let mut st = UpdateState {
+            available: Some(UpdateManifest {
+                version: "2.1.1".into(),
+                channel: "stable".into(),
+                release_date: "2026-12-16".into(),
+                windows_setup_url: "https://github.com/pureza-discord/kaze-remote/releases/download/v2.1.1/KazeLink-Setup-v2.1.1.exe".into(),
+                windows_setup_sha256: "aaaa".repeat(16),
+                windows_portable_url: String::new(),
+                windows_portable_sha256: String::new(),
+                release_notes: String::new(),
+                signature_ed25519: String::new(),
+                public_key_ed25519: String::new(),
+            }),
+            downloaded_setup_path: Some(r"C:\stale\KazeLink-Setup-v1.0.3.exe".into()),
+            verified: true,
+            apply_on_exit: true,
+            ..Default::default()
+        };
+        assert!(sanitize_update_state("2.1.0", &mut st));
+        assert!(!st.apply_on_exit);
+        assert!(st.downloaded_setup_path.is_none());
+        assert!(!st.verified);
+        assert!(st.available.is_some());
+
+        // Quando a versão instalada já é >= available, limpa available também
+        assert!(sanitize_update_state("2.1.1", &mut st));
+        assert!(st.available.is_none());
     }
 }
