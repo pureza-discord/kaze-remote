@@ -966,30 +966,29 @@ async fn handle_session(
     let keyframe_req = Arc::new(AtomicBool::new(true));
     let perms = Arc::new(Mutex::new(PermissionSet::default()));
 
-    // Em LAN Direta o padrão é resolução nativa (1080p60+ sem reduzir p/ 720p); em Relay 443 usamos 720p30 econômico
+    // Etapa 1 (Qualidade > FPS > Delay): em TODAS as rotas (inclusive Relay 443), o padrão é o perfil
+    // "Texto/Painel": resolução física NATIVA (nunca reduz para 540p/720p sozinho), 5–30 FPS adaptativos
+    // e PriorityMode::Sharpness com refinamento progressivo 4:4:4 ao ficar parado.
     let is_lan = matches!(path, TransportPath::LanQuic | TransportPath::LanTcpTls);
-    let init_preset = if path.is_relay() {
-        QualityPreset::Hd720
-    } else {
-        match cfg.max_height {
-            Some(2160) => QualityPreset::Uhd4K,
-            Some(1440) => QualityPreset::Qhd2K,
-            Some(720) => QualityPreset::Hd720,
-            Some(1080) => QualityPreset::Fhd1080,
-            _ => QualityPreset::Auto,
-        }
+    let init_preset = match cfg.max_height {
+        Some(2160) => QualityPreset::Uhd4K,
+        Some(1440) => QualityPreset::Qhd2K,
+        Some(720) => QualityPreset::Hd720,
+        Some(1080) => QualityPreset::Fhd1080,
+        _ => QualityPreset::Auto,
     };
-    let init_fps_target = if path.is_relay() {
-        FpsTarget::Fps30
-    } else {
+    let init_fps_target = if is_lan && cfg.fps >= 60 {
         FpsTarget::Fps60
+    } else {
+        FpsTarget::Fps30
     };
     let adaptive = Arc::new(Mutex::new(AdaptiveController::new(
         init_preset,
         init_fps_target,
-        PriorityMode::Fluidity,
+        PriorityMode::Sharpness,
     )));
-    let user_explicit_preset = Arc::new(AtomicBool::new(false));
+    let cap_fps_atomic = Arc::new(AtomicU32::new(init_fps_target.as_hz() as u32));
+    let refinement_enabled = Arc::new(AtomicBool::new(true));
 
     // 1) Task de comandos de controle vindos do Viewer
     let sender_ctrl = link.sender.clone();
@@ -999,7 +998,8 @@ async fn handle_session(
     let perm_ctrl = perms.clone();
     let guard_ctrl = guard.clone();
     let run_ctrl = running.clone();
-    let explicit_ctrl = user_explicit_preset.clone();
+    let cap_fps_ctrl = cap_fps_atomic.clone();
+    let ref_ctrl = refinement_enabled.clone();
     let mut ctrl_rx = link.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
         while run_ctrl.load(Ordering::Relaxed) {
@@ -1013,9 +1013,20 @@ async fn handle_session(
                     fps,
                     priority,
                 }) => {
-                    explicit_ctrl.store(preset != QualityPreset::Auto, Ordering::Relaxed);
+                    cap_fps_ctrl.store(fps.as_hz().max(15) as u32, Ordering::Relaxed);
+                    // Ativa refinamento 4:4:4 em Texto/Painel e Nitidez máxima (Sharpness); desativa apenas em Economia (720p+15fps)
+                    let want_ref = priority == PriorityMode::Sharpness
+                        || !(preset == QualityPreset::Hd720 && matches!(fps, FpsTarget::Fps15));
+                    ref_ctrl.store(want_ref, Ordering::Relaxed);
                     abr_ctrl.lock().await.update_preferences(preset, fps, priority);
                     kf_ctrl.store(true, Ordering::Relaxed);
+                    append_log(
+                        "kaze-host",
+                        "INFO",
+                        &format!(
+                            "Qualidade atualizada pelo Viewer: preset={preset:?} fps={fps:?} priority={priority:?} ref444={want_ref}"
+                        ),
+                    );
                 }
                 Some(ControlMessage::PermissionUpdate(next_p)) => {
                     guard_ctrl.set_view_only(!next_p.control_input);
@@ -1063,12 +1074,12 @@ async fn handle_session(
         }
     });
 
-    // 3) Thread de captura DXGI / GDI
+    // 3) Thread de captura DXGI / GDI (obedece FPS dinâmico escolhido pelo usuário)
     let mailbox = Arc::new(LatestFrameMailbox::new());
     let cap_mailbox = mailbox.clone();
     let cap_running = running.clone();
     let cap_monitor = selected_monitor.clone();
-    let cap_fps = if path.is_relay() { cfg.fps.min(30) } else { cfg.fps };
+    let cap_fps_t = cap_fps_atomic.clone();
     let synthetic = cfg.synthetic;
 
     let cap_thread = std::thread::Builder::new()
@@ -1085,6 +1096,7 @@ async fn handle_session(
                 }
 
                 let tick = Instant::now();
+                let cur_cap_fps = cap_fps_t.load(Ordering::Relaxed).clamp(15, 120);
                 match capturer.capture_next(Duration::from_millis(16)) {
                     Ok(CaptureOutcome::Frame(f)) => cap_mailbox.push_latest(f),
                     Ok(CaptureOutcome::Unchanged) => {}
@@ -1094,7 +1106,7 @@ async fn handle_session(
                     }
                 }
                 let elapsed = tick.elapsed();
-                let target_step = Duration::from_secs_f64(1.0 / cap_fps.max(1) as f64);
+                let target_step = Duration::from_secs_f64(1.0 / cur_cap_fps as f64);
                 if elapsed < target_step {
                     std::thread::sleep(target_step - elapsed);
                 }
@@ -1132,25 +1144,18 @@ async fn handle_session(
         }
     });
 
-    // 5) Thread de encode de vídeo (perfil econômico em Relay 443; resolução nativa 1080p60+ na LAN direta)
+    // 5) Thread de encode de vídeo (Qualidade > FPS > Delay: resolução nativa + VBR generoso + refinamento 4:4:4 estático)
     let mut cur_target = adaptive.lock().await.step(NetworkTelemetry {
         rtt_ms: if path.is_relay() { 45.0 } else if is_lan { 1.5 } else { 25.0 },
         loss_ratio: 0.0,
         encode_ms: 2.0,
     });
-    let init_mh = if is_lan && !user_explicit_preset.load(Ordering::Relaxed) {
-        None // LAN Direta em Auto envia a resolução NATIVA completa do monitor (nunca reduz para 720p!)
-    } else if path.is_relay() {
-        Some(720)
+    // Nunca reduzir resolução para 540p/720p por padrão — respeita sempre cur_target.max_height (None = nativa)
+    let init_mh = cur_target.max_height;
+    let init_bps: u32 = if is_lan {
+        10_000_000
     } else {
-        cur_target.max_height
-    };
-    let init_bps = if path.is_relay() {
-        1_100_000
-    } else if is_lan {
-        12_000_000
-    } else {
-        (cfg.bitrate_kbps * 1000).min(8_000_000)
+        (cfg.bitrate_kbps * 1000).clamp(5_000_000, 8_000_000)
     };
     let enc_params = Arc::new(std::sync::Mutex::new((
         init_mh,
@@ -1167,8 +1172,8 @@ async fn handle_session(
     let enc_params_t = enc_params.clone();
     let enc_us_t = last_enc_us.clone();
     let enc_sender_busy = link.sender.clone();
-    // Em Relay 443 e Internet usamos H.264; na LAN também H.264 HW (55+ FPS estáveis e baixa banda)
-    let codec_pref = if path.is_relay() && matches!(cfg.codec_pref, CodecPreference::Auto) {
+    let enc_ref_enabled = refinement_enabled.clone();
+    let codec_pref = if matches!(cfg.codec_pref, CodecPreference::Auto) {
         CodecPreference::H264
     } else {
         cfg.codec_pref
@@ -1180,8 +1185,12 @@ async fn handle_session(
             let mut logged_backend = false;
             let mut awaiting_idr = false;
             let mut last_idr_req = Instant::now() - Duration::from_secs(5);
+            let mut last_static_frame: Option<kaze_capture::CapturedFrame> = None;
+            let mut last_motion_at = Instant::now();
+            let mut refined_444_sent = true;
+
             while enc_running.load(Ordering::Relaxed) {
-                // Backpressure inteligente: se o transporte (ex.: Relay 443) ainda está enviando o frame anterior,
+                // Backpressure inteligente: se o transporte ainda está enviando o frame anterior,
                 // NÃO codificamos um P-frame condenado ao descarte — evitamos tempestade de IDR e mantemos mouse/teclado livres!
                 if enc_sender_busy.is_video_busy() || tx_enc.capacity() == 0 {
                     std::thread::sleep(Duration::from_millis(2));
@@ -1213,6 +1222,10 @@ async fn handle_session(
                             );
                         }
                         enc_us_t.store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        last_static_frame = Some(frame);
+                        last_motion_at = Instant::now();
+                        refined_444_sent = false;
+
                         if awaiting_idr {
                             if !enc.keyframe {
                                 if last_idr_req.elapsed() >= Duration::from_millis(450) {
@@ -1231,13 +1244,31 @@ async fn handle_session(
                             }
                         }
                     }
+                } else if !refined_444_sent
+                    && !awaiting_idr
+                    && enc_ref_enabled.load(Ordering::Relaxed)
+                    && last_motion_at.elapsed() >= Duration::from_millis(200)
+                {
+                    // Seção 2.4 — Refinamento progressivo 4:4:4: após ~200 ms de tela parada,
+                    // envia camada sem perda/quase sem perda sobre o H.264 4:2:0 para texto 12 px cristalino!
+                    if let Some(ref lf) = last_static_frame {
+                        if let Ok(Some(ref_enc)) = encoder.emit_static_refinement_444(lf, mh) {
+                            if tx_enc.try_send(ref_enc).is_ok() {
+                                refined_444_sent = true;
+                            }
+                        } else {
+                            refined_444_sent = true;
+                        }
+                    } else {
+                        refined_444_sent = true;
+                    }
                 } else {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
         })?;
 
-    // 6) Loop de envio zero-fila + controle de integridade H.264 (awaiting_idr) + ABR por rota
+    // 6) Loop de envio zero-fila + controle de integridade H.264 (awaiting_idr) + ABR maintain-resolution
     let mut abr_interval = tokio::time::interval(Duration::from_millis(300));
     let mut dropped_streak = 0u32;
     let mut tx_awaiting_idr = false;
@@ -1271,38 +1302,38 @@ async fn handle_session(
                     loss_ratio: loss_est,
                     encode_ms: enc_ms,
                 });
-                let max_cap = if path.is_relay() {
-                    1_200_000
-                } else if is_lan {
-                    16_000_000
-                } else {
-                    8_000_000
+                // Seção 2.3: teto VBR generoso (3–8 Mbps p/ 1080p; nunca travar em ~1 Mbps!)
+                // Em caso de perda sustentada, reduz FPS primeiro e recua bitrate gradualmente sem encolher resolução.
+                let base_bps: u32 = match cur_target.max_height {
+                    Some(h) if h >= 2160 => 16_000_000,
+                    Some(h) if h >= 1440 => 12_000_000,
+                    Some(h) if h <= 720 => {
+                        if cur_target.target_fps <= 15 {
+                            1_800_000 // Perfil Economia explícito
+                        } else {
+                            3_000_000
+                        }
+                    }
+                    _ => {
+                        // Resolução nativa / 1080p
+                        if is_lan {
+                            10_000_000
+                        } else if cur_target.target_fps >= 60 {
+                            8_000_000
+                        } else {
+                            6_000_000
+                        }
+                    }
                 };
-                let target_bps = match (cur_target.max_height.unwrap_or(1080), cur_target.quant_step) {
-                    (h, 0) if h >= 2160 => 16_000_000,
-                    (h, 0) if h >= 1440 => 12_000_000,
-                    (_, 0) if is_lan => 10_000_000,
-                    (_, 0) => (cfg.bitrate_kbps * 1000).min(8_000_000),
-                    (_, 1) => 3_500_000,
-                    (_, 2) => 1_800_000,
-                    _ => 1_100_000,
+                let target_bps = if loss_est > 0.0 {
+                    (base_bps as f64 * 0.65) as u32
+                } else {
+                    base_bps
                 }
-                .min(max_cap);
-                let mh = if path.is_relay() && !user_explicit_preset.load(Ordering::Relaxed) {
-                    Some(cur_target.max_height.unwrap_or(720).min(720))
-                } else if is_lan && !user_explicit_preset.load(Ordering::Relaxed) && loss_est == 0.0 {
-                    // Na LAN direta sem perda, Auto NUNCA reduz abaixo da resolução nativa (>= 1080p)
-                    None
-                } else if is_lan && !user_explicit_preset.load(Ordering::Relaxed) {
-                    Some(cur_target.max_height.unwrap_or(1080).max(1080))
-                } else {
-                    cur_target.max_height
-                };
-                let tfps = if path.is_relay() && !user_explicit_preset.load(Ordering::Relaxed) {
-                    cur_target.target_fps.min(24)
-                } else {
-                    cur_target.target_fps
-                };
+                .max(1_800_000);
+                // Respeita SEMPRE a resolução nativa ou escolhida pelo usuário (nunca força 540p/720p no Relay!)
+                let mh = cur_target.max_height;
+                let tfps = cur_target.target_fps;
                 *enc_params.lock().unwrap() = (
                     mh,
                     tfps,

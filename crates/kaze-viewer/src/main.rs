@@ -195,6 +195,7 @@ struct ViewerShared {
     requested_preset: Mutex<QualityPreset>,
     requested_fps: Mutex<FpsTarget>,
     requested_priority: Mutex<PriorityMode>,
+    active_profile_label: Mutex<String>,
     audio_on: AtomicBool,
     hud_on: AtomicBool,
     remote_name: Mutex<String>,
@@ -259,7 +260,7 @@ impl ViewerShared {
 
     fn current_quality_label(&self) -> &'static str {
         match *self.requested_preset.lock().unwrap() {
-            QualityPreset::Auto => "Auto",
+            QualityPreset::Auto => "Nativa",
             QualityPreset::Uhd4K => "4K",
             QualityPreset::Qhd2K => "2K",
             QualityPreset::Fhd1080 => "1080p",
@@ -269,18 +270,16 @@ impl ViewerShared {
 
     fn current_fps_label(&self) -> &'static str {
         match *self.requested_fps.lock().unwrap() {
+            FpsTarget::Fps15 => "15",
             FpsTarget::Fps30 => "30",
             FpsTarget::Fps60 => "60",
             FpsTarget::Max(90) => "90",
-            FpsTarget::Max(_) => "120",
+            FpsTarget::Max(_) => "90",
         }
     }
 
-    fn current_priority_label(&self) -> &'static str {
-        match *self.requested_priority.lock().unwrap() {
-            PriorityMode::Fluidity => "Fluidez",
-            PriorityMode::Sharpness => "Nitidez",
-        }
+    fn current_priority_label(&self) -> String {
+        self.active_profile_label.lock().unwrap().clone()
     }
 
     fn push_quality_update(&self) {
@@ -297,17 +296,20 @@ impl ViewerShared {
     fn format_requested_vs_delivered(&self, path: TransportPath, del_w: u32, del_h: u32, del_fps: u64) -> String {
         let req_p = *self.requested_preset.lock().unwrap();
         let req_f = *self.requested_fps.lock().unwrap();
-        let req_lbl = format!("{}{}", self.current_quality_label(), self.current_fps_label());
+        let prof = self.current_priority_label();
+        let req_lbl = format!("{}{} ({prof})", self.current_quality_label(), self.current_fps_label());
         let del_lbl = format!("{del_w}x{del_h}@{del_fps}fps");
         let target_h = req_p.target_height().unwrap_or(1080);
         let target_fps = req_f.as_hz() as u64;
 
-        let reason = if path.is_relay() {
-            Some("Relay Cloudflare 443 — limite de banda/latência")
-        } else if del_fps > 0 && del_fps + 10 < target_fps {
-            Some("limite do encoder/rede")
-        } else if del_h > 0 && req_p != QualityPreset::Auto && del_h + 40 < target_h {
-            Some("resolução do monitor host ou ABR")
+        let reason = if del_h > 0 && req_p != QualityPreset::Auto && del_h + 40 < target_h {
+            Some("resolução física do monitor do host menor que o pedido")
+        } else if del_fps > 0 && del_fps + 8 < target_fps {
+            if path.is_relay() {
+                Some("tela parada ou limite de banda do Relay 443")
+            } else {
+                Some("tela parada (FPS adaptativo) ou limite do encoder")
+            }
         } else {
             None
         };
@@ -352,7 +354,8 @@ fn compute_video_viewport(
 
     match mode {
         ScaleMode::Fit => {
-            let scale = (aw as f64 / fw as f64).min(ah as f64 / fh as f64);
+            // Seção 2.1: nunca esticar um stream de resolução menor que a janela (mantém nitidez 1:1 no máximo)!
+            let scale = (aw as f64 / fw as f64).min(ah as f64 / fh as f64).min(1.0);
             let dst_w = ((fw as f64 * scale).round() as i32).clamp(1, aw);
             let dst_h = ((fh as f64 * scale).round() as i32).clamp(1, ah);
             let dst_x = area_x + (aw - dst_w) / 2;
@@ -570,8 +573,9 @@ fn main() -> anyhow::Result<()> {
         monitors: Mutex::new(Vec::new()),
         selected_monitor: Mutex::new(0),
         requested_preset: Mutex::new(QualityPreset::Auto),
-        requested_fps: Mutex::new(FpsTarget::Fps60),
-        requested_priority: Mutex::new(PriorityMode::Fluidity),
+        requested_fps: Mutex::new(FpsTarget::Fps30),
+        requested_priority: Mutex::new(PriorityMode::Sharpness),
+        active_profile_label: Mutex::new("Texto/Painel".into()),
         audio_on: AtomicBool::new(true),
         hud_on: AtomicBool::new(true),
         remote_name: Mutex::new(clean_target.clone()),
@@ -1363,9 +1367,9 @@ async fn run_connection_cycle(shared: Arc<ViewerShared>, hwnd_raw: isize) {
             if let Some(vf) = mb_dec.take_latest() {
                 bytes_accum += vf.payload.len() as u64;
                 let cname = match vf.codec {
-                    VideoCodec::H264 => "H.264",
+                    VideoCodec::H264 => "H.264 BT.709",
                     VideoCodec::Hevc => "HEVC",
-                    VideoCodec::KazeTileLz4 => "Tile 4:4:4",
+                    VideoCodec::KazeTileLz4 => "4:4:4 Nítido",
                 };
                 {
                     let mut cl = sh_dec.codec_label.lock().unwrap();
@@ -1736,7 +1740,7 @@ unsafe extern "system" fn wnd_proc(
                         let top_off = relay_h;
                         let vid_area_h = (win_h - top_off).max(1);
 
-                        // Aviso claro quando operando via Relay Cloudflare (perfil econômico) + motivo exato da falha LAN
+                        // Aviso transparente quando operando via Relay Cloudflare (sem impor 540p/720p!)
                         if path.is_relay() {
                             let r_warn = RECT {
                                 left: 0,
@@ -1748,12 +1752,10 @@ unsafe extern "system" fn wnd_proc(
                             FillRect(hdc, &r_warn, wbr);
                             let _ = DeleteObject(wbr);
                             SetTextColor(hdc, COLORREF(0x0066_C4F2));
-                            let why = shared.last_direct_fail_reason.lock().unwrap().clone();
-                            let msg_txt = if why.is_empty() {
-                                "Relay Cloudflare 443 (720p) — passe o mouse no topo e clique 'Tentar Direta'".to_string()
-                            } else {
-                                format!("Relay 443 (720p) · Motivo LAN: {why} · Passe o mouse no topo p/ barra")
-                            };
+                            let prof = shared.current_priority_label();
+                            let msg_txt = format!(
+                                "Relay Cloudflare 443 · Resolução Nativa ({prof}) · Passe o mouse no topo p/ trocar qualidade/perfil"
+                            );
                             let mut wr = r_warn;
                             let mut wt: Vec<u16> = msg_txt.encode_utf16().collect();
                             DrawTextW(hdc, &mut wt, &mut wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1993,7 +1995,7 @@ unsafe extern "system" fn wnd_proc(
                                 "quality" => {
                                     let cur = *shared.requested_preset.lock().unwrap();
                                     let items = [
-                                        (1usize, "Auto (LAN Nativa / 1080p+)", cur == QualityPreset::Auto),
+                                        (1usize, "Nativa do monitor (Padrão)", cur == QualityPreset::Auto),
                                         (2, "4K Ultra HD (2160p)", cur == QualityPreset::Uhd4K),
                                         (3, "2K / QHD (1440p)", cur == QualityPreset::Qhd2K),
                                         (4, "Full HD (1080p)", cur == QualityPreset::Fhd1080),
@@ -2014,48 +2016,57 @@ unsafe extern "system" fn wnd_proc(
                                 "fps" => {
                                     let cur = *shared.requested_fps.lock().unwrap();
                                     let items = [
-                                        (1usize, "30 FPS", matches!(cur, FpsTarget::Fps30)),
-                                        (2, "60 FPS", matches!(cur, FpsTarget::Fps60)),
-                                        (3, "90 FPS", matches!(cur, FpsTarget::Max(90))),
-                                        (4, "120 FPS (Máx)", matches!(cur, FpsTarget::Max(v) if v >= 120)),
+                                        (1usize, "15 FPS", matches!(cur, FpsTarget::Fps15)),
+                                        (2, "30 FPS", matches!(cur, FpsTarget::Fps30)),
+                                        (3, "60 FPS", matches!(cur, FpsTarget::Fps60)),
+                                        (4, "90 FPS", matches!(cur, FpsTarget::Max(90))),
                                     ];
                                     if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
                                         let next = match sel {
-                                            1 => FpsTarget::Fps30,
-                                            3 => FpsTarget::Max(90),
-                                            4 => FpsTarget::Max(120),
-                                            _ => FpsTarget::Fps60,
+                                            1 => FpsTarget::Fps15,
+                                            2 => FpsTarget::Fps30,
+                                            3 => FpsTarget::Fps60,
+                                            _ => FpsTarget::Max(90),
                                         };
                                         *shared.requested_fps.lock().unwrap() = next;
                                         shared.push_quality_update();
                                     }
                                 }
                                 "priority" => {
-                                    let cur = *shared.requested_priority.lock().unwrap();
+                                    let cur_lbl = shared.current_priority_label();
                                     let items = [
-                                        (1usize, "Perfil: Fluido (60 FPS balanceado)", cur == PriorityMode::Fluidity),
-                                        (2, "Perfil: Nítido (prioriza texto/resolução)", cur == PriorityMode::Sharpness),
-                                        (3, "Perfil: Economia (720p · 30 FPS)", false),
-                                        (4, "Perfil: Jogo (1080p · 120 FPS · baixa latência)", false),
+                                        (1usize, "Texto/Painel (Padrão · Nativa · 30 FPS · 4:4:4)", cur_lbl == "Texto/Painel"),
+                                        (2, "Fluido (Nativa · 60 FPS · Movimento suave)", cur_lbl == "Fluido"),
+                                        (3, "Nitidez máxima (Nativa · 30 FPS · Qualidade máxima)", cur_lbl == "Nitidez máx"),
+                                        (4, "Economia (720p · 15 FPS · Baixo consumo)", cur_lbl == "Economia"),
                                     ];
                                     if let Some(sel) = show_popup_menu(hwnd, pt.x, pt.y, &items) {
                                         match sel {
-                                            2 => {
+                                            1 => {
+                                                *shared.requested_preset.lock().unwrap() = QualityPreset::Auto;
+                                                *shared.requested_fps.lock().unwrap() = FpsTarget::Fps30;
                                                 *shared.requested_priority.lock().unwrap() = PriorityMode::Sharpness;
+                                                *shared.active_profile_label.lock().unwrap() = "Texto/Painel".into();
+                                            }
+                                            2 => {
+                                                *shared.requested_preset.lock().unwrap() = QualityPreset::Auto;
+                                                *shared.requested_fps.lock().unwrap() = FpsTarget::Fps60;
+                                                *shared.requested_priority.lock().unwrap() = PriorityMode::Fluidity;
+                                                *shared.active_profile_label.lock().unwrap() = "Fluido".into();
                                             }
                                             3 => {
-                                                *shared.requested_preset.lock().unwrap() = QualityPreset::Hd720;
+                                                *shared.requested_preset.lock().unwrap() = QualityPreset::Auto;
                                                 *shared.requested_fps.lock().unwrap() = FpsTarget::Fps30;
-                                                *shared.requested_priority.lock().unwrap() = PriorityMode::Fluidity;
+                                                *shared.requested_priority.lock().unwrap() = PriorityMode::Sharpness;
+                                                *shared.active_profile_label.lock().unwrap() = "Nitidez máx".into();
                                             }
                                             4 => {
-                                                *shared.requested_preset.lock().unwrap() = QualityPreset::Fhd1080;
-                                                *shared.requested_fps.lock().unwrap() = FpsTarget::Max(120);
+                                                *shared.requested_preset.lock().unwrap() = QualityPreset::Hd720;
+                                                *shared.requested_fps.lock().unwrap() = FpsTarget::Fps15;
                                                 *shared.requested_priority.lock().unwrap() = PriorityMode::Fluidity;
+                                                *shared.active_profile_label.lock().unwrap() = "Economia".into();
                                             }
-                                            _ => {
-                                                *shared.requested_priority.lock().unwrap() = PriorityMode::Fluidity;
-                                            }
+                                            _ => {}
                                         }
                                         shared.push_quality_update();
                                     }

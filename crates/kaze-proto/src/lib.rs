@@ -76,6 +76,7 @@ impl QualityPreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FpsTarget {
+    Fps15,
     Fps30,
     Fps60,
     Max(u16),
@@ -84,9 +85,10 @@ pub enum FpsTarget {
 impl FpsTarget {
     pub fn as_hz(self) -> u16 {
         match self {
+            Self::Fps15 => 15,
             Self::Fps30 => 30,
             Self::Fps60 => 60,
-            Self::Max(hz) => hz.max(30),
+            Self::Max(hz) => hz.max(15),
         }
     }
 }

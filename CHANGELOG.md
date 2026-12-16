@@ -4,6 +4,25 @@ Todas as entregas notáveis deste projeto serão registradas aqui, etapa por eta
 
 ---
 
+## [2.1.0] - 2026-12-16 (Etapa 1 — Qualidade > FPS > Delay: Nitidez de Texto, BT.709, 4:4:4 e Seletores Reais)
+
+### Corrigido e Adicionado (Seção 2)
+- **Resolução física nativa por padrão em TODAS as rotas (inclusive Relay 443):** removida a imposição de 540p/720p e teto de 1,2 Mbps no Relay Cloudflare. Política **`maintain-resolution`**: em caso de congestionamento real (perda > 3%), reduz FPS primeiro — nunca encolhe a resolução sozinho.
+- **4 Perfis reais com efeito imediato em qualquer rota:**
+  - **Texto/Painel (Padrão):** resolução nativa, 5–30 FPS adaptativos, `PriorityMode::Sharpness` e refinamento progressivo 4:4:4 ao ficar parado.
+  - **Fluido:** resolução nativa, 60 FPS para movimento suave (VBR até 8 Mbps).
+  - **Nitidez máxima:** resolução nativa, 30 FPS, máxima qualidade e refinamento 4:4:4.
+  - **Economia:** 720p @ 15 FPS somente quando escolhido explicitamente pelo usuário.
+- **Seletores de Resolução (`Nativa / 720p / 1080p / 1440p / 4K`) e FPS (`15 / 30 / 60 / 90`) reais:** aplicados instantaneamente na captura (`cap_thread`) e no encoder (`enc_thread`) em qualquer rota, com HUD `"Pedido × Entregue"` honesto.
+- **Encoder H.264 High Profile + Cor BT.709 real (`h264_mf.rs`):** matrizes e sinalização explícita `BT.709` (`MF_MT_YUV_MATRIX`, `MF_MT_VIDEO_PRIMARIES`, `MF_MT_TRANSFER_FUNCTION`, `MF_MT_VIDEO_NOMINAL_RANGE`), `High Profile`, `Peak-Constrained VBR` generoso (`3–8 Mbps` em 1080p), `0 B-frames`, `Min QP = 14` e `QualityVsSpeed = 50` (zero cores lavadas).
+- **Refinamento progressivo 4:4:4 para tela estática (`emit_static_refinement_444`):** após ~200 ms sem movimento, envia camada 4:4:4 sem perda (`KazeTileLz4`, ~198 KB em 1080p) composta sobre o framebuffer H.264 no viewer (`seed_base_bgra`), entregando **SSIM = 1.0000** em texto colorido de 12 px e descartando ao primeiro movimento.
+- **Escala inteligente no Viewer (`ScaleMode::Fit`):** nunca estica um stream de resolução menor que a janela (`scale <= 1.0`), preservando nitidez 1:1.
+- **Prova objetiva de qualidade (`crates/kaze-codec/tests/quality_etapa1_proof.rs`):**
+  - Teste automatizado `selector_1080p30_delivers_1080p30_even_on_relay` aprovado.
+  - Medição SSIM/PSNR + imagens lado a lado em `docs/quality-proof/` (Texto 12 px: SSIM `0.4801` → `0.7346` H.264 1080p → **`1.0000`** com 4:4:4).
+
+---
+
 ## [2.0.0] - 2026-12-15 (Reforma Completa v2.0 — Fases A a H)
 
 ### Resumo das Fases C, D, E, F, G e H

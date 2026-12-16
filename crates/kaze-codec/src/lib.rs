@@ -239,8 +239,9 @@ impl AdaptiveController {
     }
 
     pub fn step(&mut self, tel: NetworkTelemetry) -> AdaptiveTarget {
-        let congested = tel.loss_ratio > 0.03 || tel.rtt_ms > 90.0 || tel.encode_ms > 18.0;
-        let healthy = tel.loss_ratio < 0.005 && tel.rtt_ms < 45.0 && tel.encode_ms < 10.0;
+        // RTT alto fixo de internet/relay (~100-350 ms) sem perda de pacotes NÃO é congestionamento!
+        let congested = tel.loss_ratio > 0.03 || tel.rtt_ms > 450.0 || tel.encode_ms > 22.0;
+        let healthy = tel.loss_ratio < 0.005 && tel.rtt_ms < 360.0 && tel.encode_ms < 14.0;
 
         if congested {
             self.good_streak = 0;
@@ -255,44 +256,37 @@ impl AdaptiveController {
             self.good_streak = 0;
         }
 
-        let base_h = self.preset.target_height().unwrap_or(1080);
         let base_fps = self.fps_target.as_hz();
 
         match self.priority {
-            // Fluidez: mantém FPS alto e reduz resolução/quantização primeiro
+            // Fluidez: mantém resolução nativa (ou preset escolhido) e reduz FPS/quantização suavemente.
+            // NUNCA encolhe para 540p ou 720p por conta própria!
             PriorityMode::Fluidity => {
-                let (h, quant, fps) = match self.tier {
-                    0 => (base_h, 0, base_fps),
-                    1 => (base_h.min(1440), 1, base_fps),
-                    2 => (base_h.min(1080), 2, base_fps),
-                    3 => (base_h.min(720), 2, base_fps),
-                    _ => (base_h.min(540), 3, base_fps.min(30)),
+                let (quant, fps) = match self.tier {
+                    0 => (0, base_fps),
+                    1 => (0, base_fps.min(45)),
+                    2 => (1, base_fps.min(30)),
+                    3 => (1, base_fps.min(24)),
+                    _ => (2, base_fps.min(15)),
                 };
                 AdaptiveTarget {
-                    max_height: if self.preset == QualityPreset::Auto || self.tier > 0 {
-                        Some(h)
-                    } else {
-                        self.preset.target_height()
-                    },
+                    max_height: self.preset.target_height(),
                     target_fps: fps,
                     quant_step: quant,
                 }
             }
-            // Nitidez: mantém resolução nítida e reduz FPS primeiro
+            // Nitidez / Texto-Painel (equivalente a degradationPreference = "maintain-resolution"):
+            // SEMPRE preserva a resolução física nativa (ou preset do usuário) e reduz FPS primeiro.
             PriorityMode::Sharpness => {
-                let (h, quant, fps) = match self.tier {
-                    0 => (base_h, 0, base_fps),
-                    1 => (base_h, 0, base_fps.min(45)),
-                    2 => (base_h, 1, base_fps.min(30)),
-                    3 => (base_h.min(1080), 1, base_fps.min(24)),
-                    _ => (base_h.min(720), 2, base_fps.min(20)),
+                let (quant, fps) = match self.tier {
+                    0 => (0, base_fps),
+                    1 => (0, base_fps.min(24)),
+                    2 => (0, base_fps.min(15)),
+                    3 => (0, base_fps.min(10)),
+                    _ => (1, base_fps.min(6)),
                 };
                 AdaptiveTarget {
-                    max_height: if self.preset == QualityPreset::Auto || self.tier >= 3 {
-                        Some(h)
-                    } else {
-                        self.preset.target_height()
-                    },
+                    max_height: self.preset.target_height(),
                     target_fps: fps,
                     quant_step: quant,
                 }
@@ -503,6 +497,18 @@ impl KazeTileLz4Decoder {
         }
     }
 
+    /// Semeia o framebuffer base (ex.: frame H.264 4:2:0) para que tiles parciais 4:4:4
+    /// componham diretamente sobre a imagem sem gerar buracos pretos.
+    pub fn seed_base_bgra(&mut self, width: u32, height: u32, bgra: &[u8]) {
+        let expected = (width as usize) * (height as usize) * 4;
+        if bgra.len() >= expected {
+            self.width = width;
+            self.height = height;
+            self.framebuffer_bgra.resize(expected, 0);
+            self.framebuffer_bgra.copy_from_slice(&bgra[..expected]);
+        }
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -702,6 +708,16 @@ impl HybridVideoEncoder {
 
         self.tile.encode_with_quant(frame, max_height, quant_step)
     }
+
+    /// Emite camada de refinamento progressivo 4:4:4 sem perda (`KazeTileLz4`, `quant_step = 0`)
+    /// quando a tela fica estática (~150-300 ms), eliminando o borrão 4:2:0 do H.264 em textos coloridos.
+    pub fn emit_static_refinement_444(
+        &mut self,
+        frame: &CapturedFrame,
+        max_height: Option<u32>,
+    ) -> Result<Option<EncodedFrame>, CodecError> {
+        self.tile.encode_with_quant(frame, max_height, 0)
+    }
 }
 
 /// Decoder híbrido: aceita tanto `VideoCodec::H264` quanto `VideoCodec::KazeTileLz4`.
@@ -754,6 +770,8 @@ impl HybridVideoDecoder {
                     Ok(Some(px)) => {
                         self.out_bgra.resize(px.len(), 0);
                         self.out_bgra.copy_from_slice(px);
+                        // Mantém base sincronizada para refinamento progressivo 4:4:4 por cima do H.264
+                        self.tile.seed_base_bgra(width, height, &self.out_bgra);
                         Ok(Some(&self.out_bgra))
                     }
                     Ok(None) => Ok(None),
@@ -762,6 +780,86 @@ impl HybridVideoDecoder {
             }
         }
     }
+}
+
+/// Calcula SSIM médio (blocos 8x8 em luminância BT.709 + canais RGB) e PSNR (dB) entre dois quadros BGRA.
+/// Usado pela prova objetiva de nitidez (Seção 2.5): meta SSIM >= 0.95 em tela estática após refinamento 4:4:4.
+pub fn compute_ssim_psnr_bgra(a: &[u8], b: &[u8], width: u32, height: u32) -> (f64, f64) {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w * h * 4;
+    if a.len() < expected || b.len() < expected || w < 8 || h < 8 {
+        return (0.0, 0.0);
+    }
+
+    // 1) PSNR sobre R, G, B
+    let mut mse_sum = 0.0f64;
+    let mut rgb_count = 0u64;
+    for i in (0..expected).step_by(4) {
+        let db = a[i] as f64 - b[i] as f64;
+        let dg = a[i + 1] as f64 - b[i + 1] as f64;
+        let dr = a[i + 2] as f64 - b[i + 2] as f64;
+        mse_sum += db * db + dg * dg + dr * dr;
+        rgb_count += 3;
+    }
+    let mse = mse_sum / (rgb_count as f64).max(1.0);
+    let psnr = if mse <= 1e-12 {
+        99.99
+    } else {
+        10.0 * ((255.0 * 255.0) / mse).log10()
+    };
+
+    // 2) SSIM (Wang et al. 2004, C1=(0.01*255)^2, C2=(0.03*255)^2) médio em janelas 8x8 por canal RGB
+    let c1 = (0.01 * 255.0_f64).powi(2);
+    let c2 = (0.03 * 255.0_f64).powi(2);
+    let mut ssim_total = 0.0f64;
+    let mut blocks = 0u64;
+
+    for by in (0..=h - 8).step_by(8) {
+        for bx in (0..=w - 8).step_by(8) {
+            for ch in 0..3usize {
+                let mut sum_x = 0.0f64;
+                let mut sum_y = 0.0f64;
+                for dy in 0..8 {
+                    let row = (by + dy) * w * 4;
+                    for dx in 0..8 {
+                        let idx = row + (bx + dx) * 4 + ch;
+                        sum_x += a[idx] as f64;
+                        sum_y += b[idx] as f64;
+                    }
+                }
+                let n = 64.0;
+                let mu_x = sum_x / n;
+                let mu_y = sum_y / n;
+
+                let mut var_x = 0.0f64;
+                let mut var_y = 0.0f64;
+                let mut cov_xy = 0.0f64;
+                for dy in 0..8 {
+                    let row = (by + dy) * w * 4;
+                    for dx in 0..8 {
+                        let idx = row + (bx + dx) * 4 + ch;
+                        let dxv = a[idx] as f64 - mu_x;
+                        let dyv = b[idx] as f64 - mu_y;
+                        var_x += dxv * dxv;
+                        var_y += dyv * dyv;
+                        cov_xy += dxv * dyv;
+                    }
+                }
+                var_x /= n - 1.0;
+                var_y /= n - 1.0;
+                cov_xy /= n - 1.0;
+
+                let num = (2.0 * mu_x * mu_y + c1) * (2.0 * cov_xy + c2);
+                let den = (mu_x * mu_x + mu_y * mu_y + c1) * (var_x + var_y + c2);
+                ssim_total += num / den;
+                blocks += 1;
+            }
+        }
+    }
+
+    let ssim = ssim_total / (blocks as f64).max(1.0);
+    (ssim, psnr)
 }
 
 #[inline]
@@ -852,10 +950,11 @@ mod tests {
             loss_ratio: 0.06,
             encode_ms: 8.0,
         };
+        // Política maintain-resolution: reduz FPS antes de mexer na resolução!
         let t_f1 = fluid.step(bad);
-        assert_eq!(t_f1.target_fps, 60);
-        assert_eq!(t_f1.max_height, Some(1440));
-        assert_eq!(t_f1.quant_step, 1);
+        assert_eq!(t_f1.target_fps, 45);
+        assert_eq!(t_f1.max_height, Some(2160));
+        assert_eq!(t_f1.quant_step, 0);
 
         let mut sharp = AdaptiveController::new(
             QualityPreset::Uhd4K,
@@ -863,7 +962,7 @@ mod tests {
             PriorityMode::Sharpness,
         );
         let t_s1 = sharp.step(bad);
-        assert_eq!(t_s1.target_fps, 45);
+        assert_eq!(t_s1.target_fps, 24);
         assert_eq!(t_s1.max_height, Some(2160));
         assert_eq!(t_s1.quant_step, 0);
 

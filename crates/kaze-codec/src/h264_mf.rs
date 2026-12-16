@@ -17,8 +17,9 @@ use windows::Win32::Media::MediaFoundation::{
     MF_EVENT_FLAG_NO_WAIT,
     MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -39,6 +40,15 @@ const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
     GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE: GUID =
     GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+const CODECAPI_AV_ENC_VIDEO_MIN_QP: GUID =
+    GUID::from_u128(0x0ee22c6a_a37c_4568_b5f6_4d741a2b1712);
+
+// Constantes BT.709 (Media Foundation) para eliminar cores lavadas ou contraste incorreto
+const MF_VIDEO_TRANSFER_MATRIX_BT709: u32 = 1;
+const MF_VIDEO_PRIMARIES_BT709: u32 = 2;
+const MF_VIDEO_TRANS_FUNC_709: u32 = 5;
+const MF_NOMINAL_RANGE_16_235: u32 = 2;
+const H264_PROFILE_HIGH: u32 = 100;
 
 #[derive(Debug, Error)]
 pub enum MfError {
@@ -116,18 +126,19 @@ pub fn bgra_to_nv12_strided_into(
             let g11 = p1[5] as i32;
             let r11 = p1[6] as i32;
 
-            y0_row[x] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            // Matriz BT.709 (limited range 16..235) alinhada ao sinalizador BT.709 do H.264 -> zero cores lavadas!
+            y0_row[x] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
             y0_row[x + 1] =
-                (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).clamp(0, 255) as u8;
-            y1_row[x] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y1_row[x] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
             y1_row[x + 1] =
-                (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
 
             let b = (b00 + b01 + b10 + b11) >> 2;
             let g = (g00 + g01 + g10 + g11) >> 2;
             let r = (r00 + r01 + r10 + r11) >> 2;
-            uv[0] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            uv[1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            uv[0] = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            uv[1] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
         }
     }
 }
@@ -202,9 +213,10 @@ pub fn nv12_to_bgra_strided(
             let x = pair_col * 2;
             let u = uv[0] as i32 - 128;
             let v = uv[1] as i32 - 128;
-            let rv = 409 * v + 128;
-            let guv = -100 * u - 208 * v + 128;
-            let bu = 516 * u + 128;
+            // Inversa exata BT.709 (limited range 16..235)
+            let rv = 459 * v + 128;
+            let guv = -55 * u - 136 * v + 128;
+            let bu = 541 * u + 128;
 
             let c00 = 298 * (y0_row[x] as i32 - 16).max(0);
             d0[0] = clamp_u8((c00 + bu) >> 8);
@@ -514,24 +526,31 @@ impl MfH264Encoder {
                 }
             }
 
-            // Configura baixa latência, velocidade máxima (QualityVsSpeed=0), CBR e GOP antes dos tipos
+            // Configura baixa latência, 0 B-frames, VBR com pico generoso, QP mínimo baixo e qualidade nítida para texto
             let gop = fps.max(1) * 2;
             if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
                 let v_true = VARIANT::from(true);
                 let _ = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_true);
                 let v_zero = VARIANT::from(0u32);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &v_zero);
-                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v_zero);
-                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &v_zero);
+                // 2 = Peak-Constrained VBR (tela parada quase 0 kbps; movimento explode até o teto)
+                let v_vbr = VARIANT::from(2u32);
+                if codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v_vbr).is_err() {
+                    let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v_zero);
+                }
+                let v_qvs = VARIANT::from(50u32);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &v_qvs);
+                let v_min_qp = VARIANT::from(14u32);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_VIDEO_MIN_QP, &v_min_qp);
                 let v_br = VARIANT::from(bitrate_bps);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &v_br);
-                let v_max_br = VARIANT::from(bitrate_bps.saturating_mul(3) / 2);
+                let v_max_br = VARIANT::from(bitrate_bps.saturating_mul(2));
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &v_max_br);
                 let v_gop = VARIANT::from(gop);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &v_gop);
             }
 
-            // OutputType (H.264)
+            // OutputType (H.264 High Profile + BT.709 explícito)
             let out_type: IMFMediaType =
                 MFCreateMediaType().map_err(|e| MfError::Api(format!("out type: {e}")))?;
             out_type
@@ -552,25 +571,40 @@ impl MfH264Encoder {
             out_type
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| MfError::Api(format!("out interlace: {e}")))?;
-            mft.SetOutputType(0, &out_type, 0)
-                .map_err(|e| MfError::Api(format!("SetOutputType: {e}")))?;
+            let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MF_VIDEO_TRANSFER_MATRIX_BT709);
+            let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MF_VIDEO_PRIMARIES_BT709);
+            let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MF_VIDEO_TRANS_FUNC_709);
+            let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MF_NOMINAL_RANGE_16_235);
+            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_PROFILE_HIGH);
+            if mft.SetOutputType(0, &out_type, 0).is_err() {
+                // Fallback seguro se o driver rejeitar High Profile explícito
+                let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                mft.SetOutputType(0, &out_type, 0)
+                    .map_err(|e| MfError::Api(format!("SetOutputType: {e}")))?;
+            }
 
             // Reaplica CodecAPI após SetOutputType para MFTs que resetam defaults (AMD AMF)
             if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
                 let v_true = VARIANT::from(true);
                 let _ = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_true);
                 let v_zero = VARIANT::from(0u32);
-                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v_zero);
-                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &v_zero);
+                let v_vbr = VARIANT::from(2u32);
+                if codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v_vbr).is_err() {
+                    let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v_zero);
+                }
+                let v_qvs = VARIANT::from(50u32);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &v_qvs);
+                let v_min_qp = VARIANT::from(14u32);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_VIDEO_MIN_QP, &v_min_qp);
                 let v_br = VARIANT::from(bitrate_bps);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &v_br);
-                let v_max_br = VARIANT::from(bitrate_bps.saturating_mul(3) / 2);
+                let v_max_br = VARIANT::from(bitrate_bps.saturating_mul(2));
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &v_max_br);
                 let v_gop = VARIANT::from(gop);
                 let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &v_gop);
             }
 
-            // InputType (NV12)
+            // InputType (NV12 com sinalização BT.709 explícita)
             let in_type: IMFMediaType =
                 MFCreateMediaType().map_err(|e| MfError::Api(format!("in type: {e}")))?;
             in_type
@@ -579,6 +613,10 @@ impl MfH264Encoder {
             in_type
                 .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
                 .map_err(|e| MfError::Api(format!("in sub: {e}")))?;
+            let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MF_VIDEO_TRANSFER_MATRIX_BT709);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MF_VIDEO_PRIMARIES_BT709);
+            let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MF_VIDEO_TRANS_FUNC_709);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MF_NOMINAL_RANGE_16_235);
             in_type
                 .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
                 .map_err(|e| MfError::Api(format!("in size: {e}")))?;
